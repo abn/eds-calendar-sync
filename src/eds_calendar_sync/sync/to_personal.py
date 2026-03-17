@@ -29,7 +29,6 @@ from eds_calendar_sync.sync.utils import is_free_time
 from eds_calendar_sync.sync.utils import is_invalid_body_error
 from eds_calendar_sync.sync.utils import is_not_found_error
 from eds_calendar_sync.sync.utils import parse_component
-from eds_calendar_sync.sync.utils import strip_exdates_for_dates
 from eds_calendar_sync.sync.utils import strip_optional_text_properties
 
 
@@ -393,14 +392,19 @@ def run_one_way_to_personal(
             if _uid:
                 work_events[_uid] = _comp
 
-        # Second pass: analysis of exception VEVENTs.
-        # Build a map from work UID → set of YYYYMMDD dates that have a valid
-        # (non-managed, non-cancelled, non-free) exception VEVENT.  Exchange
-        # stores every explicitly-defined recurring occurrence as both an EXDATE
-        # in the master VEVENT and a separate exception VEVENT with RECURRENCE-ID.
-        # Those "phantom" EXDATEs suppress GNOME Calendar display even though the
-        # occurrences are real meetings.  We strip them when writing to personal.
-        work_valid_exception_dates: dict[str, set[str]] = {}
+        # Second pass: sync every valid exception VEVENT as a standalone personal
+        # event, keyed by a compound UID "work_uid::RID::rid_str".
+        #
+        # Exchange stores every explicitly-defined recurring occurrence as both an
+        # EXDATE in the master VEVENT and a separate exception VEVENT
+        # (RECURRENCE-ID).  The EXDATE in the master is authoritative and should
+        # NOT be stripped — it prevents the RRULE from generating a phantom
+        # occurrence at that slot.  Instead, we sync each valid exception VEVENT
+        # as a standalone personal event so it appears despite the EXDATE.
+        #
+        # This approach also handles Exchange-backed personal calendars, which
+        # re-add EXDATEs even when we write the master without them (Exchange
+        # reconstructs the EXDATE list from its internal exception model).
         for _obj in work_events_list:
             _comp = parse_component(_obj)
             _rid_prop = _comp.get_first_property(ICalGLib.PropertyKind.RECURRENCEID_PROPERTY)
@@ -422,26 +426,9 @@ def run_one_way_to_personal(
                 continue
             try:
                 _rid_t = _rid_prop.get_recurrenceid()
-                _rid_date = f"{_rid_t.get_year():04d}{_rid_t.get_month():02d}{_rid_t.get_day():02d}"
-                # Detect rescheduled occurrences: DTSTART ≠ RECURRENCE-ID by date or time.
-                _dts_prop = _comp.get_first_property(ICalGLib.PropertyKind.DTSTART_PROPERTY)
-                _is_rescheduled = False
-                if _dts_prop:
-                    _dts = _dts_prop.get_dtstart()
-                    _dts_date = f"{_dts.get_year():04d}{_dts.get_month():02d}{_dts.get_day():02d}"
-                    _h, _m, _s = _rid_t.get_hour(), _rid_t.get_minute(), _rid_t.get_second()
-                    _rid_time = f"T{_h:02d}{_m:02d}{_s:02d}"
-                    _h, _m, _s = _dts.get_hour(), _dts.get_minute(), _dts.get_second()
-                    _dts_time = f"T{_h:02d}{_m:02d}{_s:02d}"
-                    _is_rescheduled = (_dts_date != _rid_date) or (_dts_time != _rid_time)
-                if _is_rescheduled:
-                    # Rescheduled: treat as a standalone event keyed by compound UID.
-                    _rid_str = _rid_t.as_ical_string()
-                    _compound_uid = f"{_uid}::RID::{_rid_str}"
-                    work_events[_compound_uid] = _comp
-                else:
-                    # Non-rescheduled: record the date so we can strip the phantom EXDATE.
-                    work_valid_exception_dates.setdefault(_uid, set()).add(_rid_date)
+                _rid_str = _rid_t.as_ical_string()
+                _compound_uid = f"{_uid}::RID::{_rid_str}"
+                work_events[_compound_uid] = _comp
             except Exception:
                 pass
 
@@ -456,52 +443,40 @@ def run_one_way_to_personal(
 
         for work_uid, comp in work_events.items():
             base_uid = comp.get_uid()
+            _summary = comp.get_summary() or work_uid
 
             # Skip events we created ourselves (managed events in the work
             # calendar are "Busy" blocks synced from personal by --only-to-work
             # or --both).  Re-syncing them to personal would create circular
             # duplicates and trigger a UNIQUE constraint violation.
             if EventSanitizer.is_managed_event(comp):
-                logger.debug(f"Skipping managed event: {base_uid}")
+                logger.debug(f"Skipping managed event: {_summary} ({base_uid})")
                 continue
 
             # Skip cancelled events entirely.
             if is_event_cancelled(comp):
-                logger.debug(f"Skipping cancelled event: {base_uid}")
+                logger.debug(f"Skipping cancelled event: {_summary} ({base_uid})")
                 continue
 
             # Skip transparent (free-time) events.
             if is_free_time(comp):
-                logger.debug(f"Skipping transparent (free-time) event: {base_uid}")
+                logger.debug(f"Skipping transparent (free-time) event: {_summary} ({base_uid})")
                 continue
 
-            # Skip recurring events where every occurrence is excluded by EXDATE.
-            # Check against the stripped iCal so that series whose EXDATEs
-            # are all "phantom" (covered by valid exception VEVENTs) are
-            # not incorrectly skipped.
-            _valid_ex_dates = work_valid_exception_dates.get(work_uid, set())
-            if _valid_ex_dates:
-                _stripped = ICalGLib.Component.new_from_string(
-                    strip_exdates_for_dates(comp.as_ical_string(), _valid_ex_dates)
-                )
-                _has_valid = has_valid_occurrences(_stripped)
-            else:
-                _has_valid = has_valid_occurrences(comp)
-
-            if not _has_valid:
+            # Skip recurring series where every RRULE occurrence is excluded
+            # by EXDATE and there are no remaining occurrences to show.
+            # Exception VEVENTs for those dates are synced as standalone
+            # events (compound key), so skipping a fully-excluded master is safe.
+            if not has_valid_occurrences(comp):
                 logger.debug(
                     f"Skipping empty recurring series "
-                    f"(all occurrences excluded by EXDATE): {base_uid}"
+                    f"(all occurrences excluded by EXDATE): {_summary} ({base_uid})"
                 )
                 continue
 
             work_uids_seen.add(work_uid)
 
             ical_str = comp.as_ical_string()
-            # Strip phantom EXDATEs before hashing and syncing.
-            if work_uid in work_valid_exception_dates:
-                ical_str = strip_exdates_for_dates(ical_str, work_valid_exception_dates[work_uid])
-
             obj_hash = compute_hash(ical_str)
 
             if work_uid not in state:

@@ -359,11 +359,11 @@ Since UIDs change on import, change detection must be based on a content hash of
 - Source changes: work event changed → update personal mirror
 - Target tampering: personal mirror was manually edited → revert to authoritative content
 
-### Compound UID for Exception VEVENTs (One-way Sync)
+### Compound UID for Exception VEVENTs
 
-In one-way sync (work → personal), both a master VEVENT and its exception VEVENTs have the same `UID` but represent distinct events. The state DB has a `UNIQUE` constraint on `source_uid`. Storing both under the same UID would cause a constraint violation.
+Both the master VEVENT and its exception VEVENTs share the same `UID`, but they represent distinct events in the personal calendar. The state DB has a `UNIQUE` constraint on `source_uid`. Storing both under the same UID would cause a constraint violation.
 
-**Solution**: Build a compound state key: `{base_uid}::RID::{recurrence_id_string}` for exception VEVENTs, and plain `{base_uid}` for master VEVENTs.
+**Solution**: Build a compound state key: `{base_uid}::RID::{recurrence_id_string}` for exception VEVENTs, and plain `{base_uid}` for master VEVENTs. This applies to both `two_way.py` and `to_personal.py`.
 
 ### Master VEVENT Overwritten by Exception VEVENT (Bidirectional Sync)
 
@@ -373,16 +373,53 @@ When building an in-memory `dict[uid → component]` with a plain assignment (`d
 
 **Symptom**: `len(raw_list)` > `len(dict)` — the difference counts overwritten entries.
 
-**Fix for bidirectional sync**: skip exception VEVENTs when building the dict:
+**Fix**: skip exception VEVENTs when building the primary `uid → component` dict (first pass):
 
 ```python
 if comp.get_first_property(ICalGLib.PropertyKind.RECURRENCEID_PROPERTY):
     continue
 ```
 
-The master `VEVENT`'s `EXDATE` list already encodes any declined or cancelled occurrences, so skipping exception VEVENTs is safe for the purpose of copying the recurring series to the target calendar.
+Then process exception VEVENTs in a dedicated second pass (see below).
 
-**Note**: `to_personal.py` uses compound UID keys so that both master and exception VEVENTs are stored and synced individually.  `two_way.py` uses a hybrid approach: non-rescheduled exception VEVENTs (DTSTART date and time both equal RECURRENCE-ID) are skipped when building the work-events dict, and instead their RECURRENCE-ID date is stripped from the master's phantom EXDATEs so the RRULE generates the occurrence in the personal calendar.  **Rescheduled** exception VEVENTs (DTSTART date **or time** differs from RECURRENCE-ID — including same-day time shifts such as 10:30→11:30) are added to `work_events` with a compound key `uid::RID::rid_str`, so they appear at their new time in personal without causing a phantom occurrence at the original slot.
+### Exception VEVENTs as Standalone Personal Events
+
+Both `two_way.py` and `to_personal.py` use the same two-pass strategy:
+
+**Pass 1** — build `work_events: dict[str, ICalGLib.Component]` from master VEVENTs only
+(exception VEVENTs are skipped to prevent the RRULE-overwrite problem above).
+
+**Pass 2** — iterate every exception VEVENT; for each one that passes all guards
+(not managed, not cancelled, not transparent, not declined by owner), add it to
+`work_events` under a compound key:
+
+```python
+_compound_uid = f"{uid}::RID::{rid_str}"
+work_events[_compound_uid] = exception_comp
+```
+
+The compound key prevents DB `UNIQUE` constraint collisions and lets the sync engine
+treat the exception as a distinct event from the master.
+
+During sanitisation, `RECURRENCE-ID` is stripped, making the personal mirror a clean
+standalone event. The master's `EXDATE` for that occurrence date is **never stripped**
+— it prevents the `RRULE` from generating a phantom duplicate at that slot, and the
+standalone exception event provides the occurrence visibility.
+
+**Why not strip EXDATEs?** Exchange personal calendars reconstruct the full EXDATE list
+from their internal exception model after any write. Stripping EXDATEs before writing
+is ineffective: Exchange re-adds them immediately. For non-Exchange personal calendars
+the same design is correct: the EXDATE blocks the RRULE occurrence, and the standalone
+event fills the slot instead — no duplicate, correct time shown.
+
+This approach handles all Exchange exception patterns uniformly:
+- **Non-rescheduled occurrence** (DTSTART == RECURRENCE-ID): standalone event at the
+  original time; master EXDATE kept → no RRULE duplicate.
+- **Rescheduled occurrence** (DTSTART ≠ RECURRENCE-ID, same day or different day):
+  standalone event at the new time; master EXDATE kept → original slot stays empty.
+- **Future-series master** (RECURRENCE-ID + RRULE, "Change all future occurrences"):
+  sanitiser strips RECURRENCE-ID, RRULE survives → personal mirror is a new recurring
+  series starting at the cut-point.
 
 ### ORGANIZER and ATTENDEE Must Be Stripped
 
