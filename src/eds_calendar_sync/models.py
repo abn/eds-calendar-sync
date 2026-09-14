@@ -61,6 +61,17 @@ class CalendarSyncError(Exception):
     pass
 
 
+class SyncLockedError(Exception):
+    """Raised when another sync run already holds this calendar pair's lock.
+
+    Deliberately not a CalendarSyncError subclass so callers can map it to a
+    distinct, retryable exit code without it being swallowed by generic
+    sync-error handling.
+    """
+
+    pass
+
+
 @dataclass
 class SyncConfig:
     """Configuration for calendar sync operation."""

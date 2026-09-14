@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Annotated
+from typing import NoReturn
 
 import typer
 from rich.console import Console
@@ -17,15 +18,23 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from eds_calendar_sync.automation import NonInteractiveError
+from eds_calendar_sync.automation import confirm as _agent_confirm
 from eds_calendar_sync.db import get_all_calendar_ids
 from eds_calendar_sync.db import migrate_calendar_id
 from eds_calendar_sync.db import query_status_all_pairs
 from eds_calendar_sync.eds_client import get_calendar_display_info
+from eds_calendar_sync.exit_codes import ExitCode
+from eds_calendar_sync.exit_codes import worst
 from eds_calendar_sync.models import CalendarPairConfig
 from eds_calendar_sync.models import CalendarSyncError
 from eds_calendar_sync.models import SyncConfig
+from eds_calendar_sync.models import SyncLockedError
 from eds_calendar_sync.models import default_config_path
 from eds_calendar_sync.models import default_state_db_path
+from eds_calendar_sync.output import Envelope
+from eds_calendar_sync.output import emit_json
+from eds_calendar_sync.output import json_error
 from eds_calendar_sync.sync import CalendarSynchronizer
 
 # ---------------------------------------------------------------------------
@@ -38,7 +47,10 @@ app = typer.Typer(
     help="Bidirectional calendar sync between work and personal calendars via EDS.",
 )
 
+# Data output -> stdout; diagnostics/logs -> stderr, so a single JSON document
+# on stdout is never corrupted by log lines.
 console = Console()
+err_console = Console(stderr=True)
 
 
 # ---------------------------------------------------------------------------
@@ -53,6 +65,11 @@ class _State:
     config_path: Path | None = None
     state_db: Path | None = None
     verbose: bool = False
+    output: str = "rich"
+    quiet: bool = False
+    no_color: bool = False
+    non_interactive: bool = False
+    result_file: Path | None = None
 
 
 state = _State()
@@ -77,6 +94,81 @@ def _state_db_path(global_defaults: dict[str, str] | None = None) -> Path:
     return default_state_db_path()
 
 
+def _write_result_file(envelope: dict) -> None:
+    """Atomically write the JSON envelope to --result-file, if set."""
+    if state.result_file is None:
+        return
+    import json
+    import tempfile
+
+    path = state.result_file
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+        with os.fdopen(fd, "w") as fh:
+            json.dump(envelope, fh, default=str)
+        os.replace(tmp, path)
+    except OSError as e:
+        err_console.print(f"[yellow]Warning:[/] could not write result file {path}: {e}")
+
+
+def _emit_result(
+    command: str,
+    data,
+    *,
+    ok: bool,
+    exit_code: ExitCode,
+    error: dict | None = None,
+) -> None:
+    """Emit the machine-readable envelope (json mode) and/or write --result-file."""
+    if state.output != "json" and state.result_file is None:
+        return
+    payload = Envelope(
+        command=command, ok=ok, exit_code=int(exit_code), error=error, data=data
+    ).to_dict()
+    if state.output == "json":
+        emit_json(payload)
+    _write_result_file(payload)
+
+
+def _fail(
+    command: str, exit_code: ExitCode, code: str, message: str, *, emit: bool = True
+) -> NoReturn:
+    """Emit a JSON error envelope (if requested), print, and exit.
+
+    ``emit=False`` is used when an outer runner owns the single stdout envelope
+    (multi-pair aggregation) so we do not print two JSON documents.
+    """
+    if emit:
+        _emit_result(command, None, ok=False, exit_code=exit_code, error=json_error(code, message))
+    err_console.print(f"[bold red]Error:[/] {message}")
+    raise typer.Exit(int(exit_code))
+
+
+def _exit_code_from_exception(exc: BaseException) -> ExitCode:
+    """Map a raised typer.Exit/SystemExit to an ExitCode (default ERROR).
+
+    typer.Exit is a RuntimeError (not SystemExit), carrying ``exit_code``;
+    SystemExit carries ``code``.
+    """
+    raw = getattr(exc, "exit_code", None)
+    if raw is None:
+        raw = getattr(exc, "code", None)
+    try:
+        return ExitCode(int(raw)) if raw is not None else ExitCode.ERROR
+    except (ValueError, TypeError):
+        return ExitCode.ERROR
+
+
+def _version_callback(value: bool) -> bool:
+    if value:
+        from eds_calendar_sync import __version__
+
+        typer.echo(__version__)
+        raise typer.Exit(int(ExitCode.OK))
+    return value
+
+
 @app.callback()
 def _global(
     config: Annotated[
@@ -91,11 +183,59 @@ def _global(
         bool,
         typer.Option("--verbose", "-v", help="Enable verbose debug output"),
     ] = False,
+    output: Annotated[
+        str,
+        typer.Option(
+            "--output",
+            help="Output format: 'rich' (human) or 'json' (machine-readable)",
+        ),
+    ] = "rich",
+    quiet: Annotated[
+        bool,
+        typer.Option("--quiet", help="Suppress non-error diagnostics"),
+    ] = False,
+    no_color: Annotated[
+        bool,
+        typer.Option("--no-color", help="Disable ANSI colour"),
+    ] = False,
+    non_interactive: Annotated[
+        bool,
+        typer.Option(
+            "--non-interactive",
+            help="Never prompt; fail if a prompt would be required (does not imply --yes)",
+        ),
+    ] = False,
+    result_file: Annotated[
+        Path | None,
+        typer.Option("--result-file", help="Write the JSON result envelope to this path"),
+    ] = None,
+    version: Annotated[
+        bool,
+        typer.Option(
+            "--version",
+            is_eager=True,
+            callback=_version_callback,
+            help="Show the version and exit",
+        ),
+    ] = False,
 ) -> None:
+    if output not in ("rich", "json"):
+        Console(stderr=True).print(f"[bold red]Error:[/] invalid --output: {output!r}")
+        raise typer.Exit(int(ExitCode.USAGE))
+
+    global console, err_console
+    console = Console(no_color=no_color)
+    err_console = Console(stderr=True, no_color=no_color)
+
     state.config_path = config
     state.state_db = state_db
     state.verbose = verbose
-    _setup_logging(verbose)
+    state.output = output
+    state.quiet = quiet
+    state.no_color = no_color
+    state.non_interactive = non_interactive
+    state.result_file = result_file
+    _setup_logging(verbose, quiet)
 
 
 # ---------------------------------------------------------------------------
@@ -103,12 +243,18 @@ def _global(
 # ---------------------------------------------------------------------------
 
 
-def _setup_logging(verbose: bool) -> None:
+def _setup_logging(verbose: bool, quiet: bool = False) -> None:
+    if verbose:
+        level = logging.DEBUG
+    elif quiet:
+        level = logging.WARNING
+    else:
+        level = logging.INFO
     logging.basicConfig(
-        level=logging.DEBUG if verbose else logging.INFO,
+        level=level,
         format="%(message)s",
         datefmt="[%X]",
-        handlers=[RichHandler(rich_tracebacks=True, show_path=False, console=console)],
+        handlers=[RichHandler(rich_tracebacks=True, show_path=False, console=err_console)],
     )
 
 
@@ -138,7 +284,7 @@ def _parse_start_date(value) -> date | None:
     try:
         return date.fromisoformat(text)
     except ValueError:
-        console.print(f"[bold red]Error:[/] invalid start date {text!r} (expected YYYY-MM-DD)")
+        err_console.print(f"[bold red]Error:[/] invalid start date {text!r} (expected YYYY-MM-DD)")
         raise typer.Exit(1) from None
 
 
@@ -185,7 +331,7 @@ def _load_app_config(
         work_id = sec.get("work_calendar_id") or global_defaults.get("work_calendar_id")
         personal_id = sec.get("personal_calendar_id") or global_defaults.get("personal_calendar_id")
         if not work_id or not personal_id:
-            console.print(
+            err_console.print(
                 f"[bold red]Error:[/] [pair:{pair_name}] must have "
                 "[cyan]work_calendar_id[/] and [cyan]personal_calendar_id[/]."
             )
@@ -340,7 +486,7 @@ def _build_config(
         personal_id = personal_id or pairs[0].personal_calendar_id
 
     if not work_id or not personal_id:
-        console.print(
+        err_console.print(
             "[bold red]Error:[/] Work and personal calendar IDs must be provided via "
             "[cyan]--work-calendar[/]/[cyan]--personal-calendar[/] or in the config file."
         )
@@ -365,12 +511,26 @@ def _build_config(
     )
 
 
-def _run_sync(cfg: SyncConfig) -> None:
-    """Core sync runner: display panel, confirm, run, show results."""
+def _run_sync(cfg: SyncConfig, *, emit: bool = True) -> tuple[dict, ExitCode]:
+    """Core sync runner: preflight, confirm, run, and report.
+
+    Returns (result_data, exit_code). Raises typer.Exit on fatal failure.
+    When emit is False the caller is responsible for emitting the envelope
+    (used by the multi-pair runner to produce a single JSON document).
+    """
     from eds_calendar_sync.preflight import run_preflight_checks
 
-    if not run_preflight_checks(cfg, console):
-        raise typer.Exit(1)
+    command = "clear" if cfg.clear else ("refresh" if cfg.refresh else "sync")
+
+    # Preflight diagnostics go to stderr so JSON stdout stays clean.
+    if not run_preflight_checks(cfg, err_console):
+        _fail(
+            command,
+            ExitCode.ENVIRONMENT,
+            "preflight_failed",
+            "preflight checks failed",
+            emit=emit,
+        )
 
     work_name, work_account, work_uid = get_calendar_display_info(cfg.work_calendar_id)
     personal_name, personal_account, personal_uid = get_calendar_display_info(
@@ -426,44 +586,72 @@ def _run_sync(cfg: SyncConfig) -> None:
         info.append("\n  Mode:      ")
         info.append("DRY RUN", style="bold magenta")
 
-    console.print(Panel(info, title="[bold]EDS Calendar Sync[/bold]"))
+    if state.output == "rich":
+        console.print(Panel(info, title="[bold]EDS Calendar Sync[/bold]"))
 
-    # -- Confirmation --------------------------------------------------------
-    if not cfg.yes and not cfg.dry_run:
-        typer.confirm("Proceed?", abort=True)
+    # -- Confirmation (routed through the automation guard) ------------------
+    try:
+        if not cfg.dry_run:
+            _agent_confirm("Proceed?", yes=cfg.yes, non_interactive=state.non_interactive)
+    except NonInteractiveError as e:
+        _fail(command, ExitCode.USAGE, e.code, e.message, emit=emit)
 
     # -- Run -----------------------------------------------------------------
     try:
         stats = CalendarSynchronizer(cfg).run()
+    except SyncLockedError as e:
+        data = {"dry_run": cfg.dry_run, "locked": True}
+        if emit:
+            _emit_result(
+                command,
+                data,
+                ok=False,
+                exit_code=ExitCode.LOCKED,
+                error=json_error("locked", str(e)),
+            )
+        err_console.print(f"[yellow]Sync skipped (locked):[/] {e}")
+        raise typer.Exit(int(ExitCode.LOCKED)) from None
     except CalendarSyncError as e:
-        console.print(f"[bold red]Sync failed:[/] {e}")
-        raise typer.Exit(1) from None
+        _fail(command, ExitCode.ERROR, "sync_failed", str(e), emit=emit)
     except KeyboardInterrupt:
-        console.print("[yellow]Interrupted by user[/]")
-        raise typer.Exit(130) from None
+        err_console.print("[yellow]Interrupted by user[/]")
+        raise typer.Exit(int(ExitCode.INTERRUPT)) from None
     except Exception as e:
-        console.print_exception()
-        console.print(f"[bold red]Unexpected error:[/] {e}")
-        raise typer.Exit(1) from e
+        err_console.print_exception()
+        _fail(command, ExitCode.ERROR, "unexpected_error", str(e), emit=emit)
 
-    # -- Results table -------------------------------------------------------
-    results = Table.grid(padding=(0, 2))
-    results.add_column(style="bold")
-    results.add_column(justify="right")
-    results.add_row("Added", str(stats.added))
-    results.add_row("Modified", str(stats.modified))
-    results.add_row("Deleted", str(stats.deleted))
-    error_val = Text(str(stats.errors))
-    if stats.errors == 0:
-        error_val.append(" ✓", style="green")
-    else:
-        error_val.stylize("bold red")
-    results.add_row("Errors", error_val)
+    exit_code = ExitCode.ERROR if stats.errors else ExitCode.OK
+    data = {
+        "dry_run": cfg.dry_run,
+        "locked": False,
+        "direction": cfg.sync_direction,
+        "work_calendar_id": cfg.work_calendar_id,
+        "personal_calendar_id": cfg.personal_calendar_id,
+        "added": stats.added,
+        "modified": stats.modified,
+        "deleted": stats.deleted,
+        "errors": stats.errors,
+    }
+    if emit:
+        _emit_result(command, data, ok=stats.errors == 0, exit_code=exit_code)
 
-    console.print(Panel(results, title="[bold]Results[/bold]", expand=False))
+    # -- Results table (rich only) ------------------------------------------
+    if state.output == "rich":
+        results = Table.grid(padding=(0, 2))
+        results.add_column(style="bold")
+        results.add_column(justify="right")
+        results.add_row("Added", str(stats.added))
+        results.add_row("Modified", str(stats.modified))
+        results.add_row("Deleted", str(stats.deleted))
+        error_val = Text(str(stats.errors))
+        if stats.errors == 0:
+            error_val.append(" ✓", style="green")
+        else:
+            error_val.stylize("bold red")
+        results.add_row("Errors", error_val)
+        console.print(Panel(results, title="[bold]Results[/bold]", expand=False))
 
-    if stats.errors:
-        raise typer.Exit(1)
+    return data, exit_code
 
 
 # ---------------------------------------------------------------------------
@@ -549,55 +737,49 @@ def _run_multi_pair(
             raise typer.Exit(1)
         pairs = matches
 
-    if len(pairs) == 1:
-        cfg = _build_config_for_pair(
-            pairs[0],
-            global_defaults,
-            to_personal=to_personal,
-            to_work=to_work,
-            dry_run=dry_run,
-            refresh=refresh,
-            clear=clear,
-            yes=yes,
-            keep_reminders=keep_reminders,
-            from_date=from_date,
-        )
-        _run_sync(cfg)
-        return
+    command = "clear" if clear else ("refresh" if refresh else "sync")
+    multi = len(pairs) > 1
 
     # Multiple pairs: show a summary table, confirm once, run sequentially.
-    summary = Table(show_header=True, header_style="bold cyan", box=None, padding=(0, 2))
-    summary.add_column("Pair")
-    summary.add_column("Work calendar ID", overflow="fold")
-    summary.add_column("Personal calendar ID", overflow="fold")
-    summary.add_column("Direction")
-    for p in pairs:
-        direction = p.sync_direction or global_defaults.get("sync_direction") or "both"
-        if to_personal:
-            direction = "to-personal"
-        elif to_work:
-            direction = "to-work"
-        dir_label = {
-            "both": "↔ Both",
-            "to-personal": "→ Work→Personal",
-            "to-work": "← Personal→Work",
-        }.get(direction, direction)
-        summary.add_row(p.name, p.work_calendar_id, p.personal_calendar_id, dir_label)
+    if multi:
+        summary = Table(show_header=True, header_style="bold cyan", box=None, padding=(0, 2))
+        summary.add_column("Pair")
+        summary.add_column("Work calendar ID", overflow="fold")
+        summary.add_column("Personal calendar ID", overflow="fold")
+        summary.add_column("Direction")
+        for p in pairs:
+            direction = p.sync_direction or global_defaults.get("sync_direction") or "both"
+            if to_personal:
+                direction = "to-personal"
+            elif to_work:
+                direction = "to-work"
+            dir_label = {
+                "both": "↔ Both",
+                "to-personal": "→ Work→Personal",
+                "to-work": "← Personal→Work",
+            }.get(direction, direction)
+            summary.add_row(p.name, p.work_calendar_id, p.personal_calendar_id, dir_label)
 
-    op = "DRY RUN " if dry_run else ""
-    console.print(
-        Panel(
-            summary,
-            title=f"[bold]EDS Calendar Sync — {op}{len(pairs)} pairs[/bold]",
-        )
-    )
+        op = "DRY RUN " if dry_run else ""
+        if state.output == "rich":
+            console.print(
+                Panel(summary, title=f"[bold]EDS Calendar Sync — {op}{len(pairs)} pairs[/bold]")
+            )
+        try:
+            if not dry_run:
+                _agent_confirm(
+                    f"Run for all {len(pairs)} pair(s)?",
+                    yes=yes,
+                    non_interactive=state.non_interactive,
+                )
+        except NonInteractiveError as e:
+            _fail(command, ExitCode.USAGE, e.code, e.message)
 
-    if not yes and not dry_run:
-        typer.confirm(f"Run for all {len(pairs)} pair(s)?", abort=True)
-
-    total_errors = 0
+    pair_results: list[dict] = []
+    exit_codes: list[ExitCode] = []
     for pair in pairs:
-        console.rule(f"[bold]Pair: {pair.name}[/bold]")
+        if state.output == "rich" and multi:
+            console.rule(f"[bold]Pair: {pair.name}[/bold]")
         cfg = _build_config_for_pair(
             pair,
             global_defaults,
@@ -606,19 +788,31 @@ def _run_multi_pair(
             dry_run=dry_run,
             refresh=refresh,
             clear=clear,
-            yes=True,  # already confirmed above
+            yes=True if multi else yes,
             keep_reminders=keep_reminders,
             from_date=from_date,
         )
         try:
-            _run_sync(cfg)
-        except SystemExit as e:
-            if e.code and e.code != 0:
-                total_errors += 1
+            data, code = _run_sync(cfg, emit=False)
+            pair_results.append({"pair": pair.name, **data})
+            exit_codes.append(code)
+        except (typer.Exit, SystemExit) as e:
+            code = _exit_code_from_exception(e)
+            pair_results.append({"pair": pair.name, "status": "error", "exit_code": int(code)})
+            exit_codes.append(code)
 
-    if total_errors:
-        console.print(f"\n[bold red]{total_errors} pair(s) finished with errors.[/bold red]")
-        raise typer.Exit(1)
+    overall = worst(exit_codes) if exit_codes else ExitCode.OK
+    _emit_result(
+        command,
+        {"dry_run": dry_run, "pairs": pair_results},
+        ok=overall == ExitCode.OK,
+        exit_code=overall,
+    )
+
+    if overall != ExitCode.OK:
+        if state.output == "rich" and multi:
+            console.print("\n[bold red]Some pairs finished with errors.[/bold red]")
+        raise typer.Exit(int(overall))
 
 
 @app.command()
@@ -675,6 +869,13 @@ def sync(
         return
 
     # No config pairs — fall back to interactive wizard
+    if state.non_interactive:
+        _fail(
+            "sync",
+            ExitCode.USAGE,
+            "non_interactive",
+            "no calendars configured; pass --work-calendar/--personal-calendar or add a pair",
+        )
     if not to_personal and not to_work:
         work_calendar, personal_calendar, direction = _interactive_sync_setup()
         to_personal = direction == "to-personal"
@@ -889,7 +1090,7 @@ def _pick_calendar(
     if allow_skip and choice == 0:
         return None
     if choice < 1 or choice > n:
-        console.print("[bold red]Error:[/] Invalid selection.")
+        err_console.print("[bold red]Error:[/] Invalid selection.")
         raise typer.Exit(1)
     return entries[choice - 1][4]
 
@@ -911,7 +1112,7 @@ def _interactive_sync_setup() -> tuple[str, str, str]:
 
     _, eds_entries = _load_eds_calendars()
     if not eds_entries:
-        console.print("[bold red]Error:[/] No EDS calendars found.")
+        err_console.print("[bold red]Error:[/] No EDS calendars found.")
         raise typer.Exit(1)
 
     uid_to_idx = {suid: i + 1 for i, (_, _, _, _, suid) in enumerate(eds_entries)}
@@ -951,7 +1152,7 @@ def _interactive_sync_setup() -> tuple[str, str, str]:
     dir_choice = typer.prompt("Select direction [1-3]", type=int, default=1)
     direction = {1: "both", 2: "to-personal", 3: "to-work"}.get(dir_choice)
     if direction is None:
-        console.print("[bold red]Error:[/] Invalid selection.")
+        err_console.print("[bold red]Error:[/] Invalid selection.")
         raise typer.Exit(1)
 
     console.print()
@@ -996,12 +1197,49 @@ def migrate(
     """
     state_db_path = _state_db_path()
     if not state_db_path.exists():
-        console.print(f"[bold red]Error:[/] State database not found: {state_db_path}")
+        err_console.print(f"[bold red]Error:[/] State database not found: {state_db_path}")
         raise typer.Exit(1)
 
     # ---- Audit mode (no arguments) ----------------------------------------
     if old is None:
         all_uids = get_all_calendar_ids(state_db_path)
+
+        # Headless audit: JSON output or --non-interactive reports unresolved
+        # UIDs and exits instead of prompting for replacements.
+        if state.output == "json" or state.non_interactive:
+            _, entries = _load_eds_calendars()
+            by_uid = {suid: (sname, account) for sname, account, _, _, suid in entries}
+            rows_out = []
+            missing_uid = []
+            for uid in all_uids:
+                if uid in by_uid:
+                    sname, account = by_uid[uid]
+                    rows_out.append({"uid": uid, "name": sname, "account": account, "active": True})
+                else:
+                    rows_out.append({"uid": uid, "name": None, "account": None, "active": False})
+                    missing_uid.append(uid)
+            error = (
+                json_error(
+                    "unresolved_uids", f"{len(missing_uid)} calendar UID(s) no longer resolve"
+                )
+                if missing_uid
+                else None
+            )
+            _emit_result(
+                "migrate",
+                {"dry_run": dry_run, "audit": rows_out, "missing": missing_uid},
+                ok=not missing_uid,
+                exit_code=ExitCode.OK if not missing_uid else ExitCode.ENVIRONMENT,
+                error=error,
+            )
+            if missing_uid:
+                err_console.print(
+                    f"[bold red]Error:[/] {len(missing_uid)} unresolved calendar UID(s); "
+                    "run without --non-interactive to pick replacements"
+                )
+                raise typer.Exit(int(ExitCode.ENVIRONMENT))
+            return
+
         if not all_uids:
             console.print("[yellow]State database is empty — nothing to audit.[/]")
             return
@@ -1066,7 +1304,7 @@ def migrate(
     if new is None:
         _, eds_entries = _load_eds_calendars()
         if not eds_entries:
-            console.print("[bold red]Error:[/] No EDS calendars found.")
+            err_console.print("[bold red]Error:[/] No EDS calendars found.")
             raise typer.Exit(1)
         _print_picker_table(eds_entries)
         console.print()
@@ -1131,6 +1369,55 @@ def status() -> None:
 
     # Try to resolve the configured calendar pairs' display names via EDS.
     _, config_pairs = _load_app_config(_config_path())
+
+    if state.output == "json":
+        db_rows = query_status_all_pairs(db_path)
+        pairs_data = []
+        for cp in config_pairs:
+            pair_state = [
+                {
+                    "origin": r["origin"],
+                    "tracked": r["count"],
+                    "last_sync_at": r["last_sync_at"],
+                }
+                for r in db_rows
+                if r["work_calendar_id"] == cp.work_calendar_id
+                and r["personal_calendar_id"] == cp.personal_calendar_id
+            ]
+            pairs_data.append(
+                {
+                    "name": cp.name,
+                    "work_calendar_id": cp.work_calendar_id,
+                    "personal_calendar_id": cp.personal_calendar_id,
+                    "options": {
+                        "direction": cp.sync_direction,
+                        "start_date": cp.start_date.isoformat() if cp.start_date else None,
+                        "keep_reminders": cp.keep_reminders,
+                        "private_work_sync": cp.private_work_sync,
+                        "work_account_email": cp.work_account_email,
+                    },
+                    "state": pair_state,
+                }
+            )
+        tracked: dict[tuple[str, str], list] = {}
+        for r in db_rows:
+            key = (r["work_calendar_id"], r["personal_calendar_id"])
+            tracked.setdefault(key, []).append(
+                {"origin": r["origin"], "tracked": r["count"], "last_sync_at": r["last_sync_at"]}
+            )
+        data = {
+            "config_path": str(cfg_path),
+            "config_exists": config_exists,
+            "state_db_path": str(db_path),
+            "state_db_exists": db_exists,
+            "pairs": pairs_data,
+            "tracked": [
+                {"work_calendar_id": k[0], "personal_calendar_id": k[1], "origins": v}
+                for k, v in tracked.items()
+            ],
+        }
+        _emit_result("status", data, ok=True, exit_code=ExitCode.OK)
+        return
 
     if config_pairs:
         cfg_info.append("\n")
@@ -1233,9 +1520,24 @@ def calendars() -> None:
     gi.require_version("EDataServer", "1.2")
     from gi.repository import EDataServer
 
+    if state.output == "json":
+        try:
+            _, entries = _load_eds_calendars()
+        except Exception as e:
+            _fail("calendars", ExitCode.ENVIRONMENT, "eds_unavailable", str(e))
+        data = [
+            {"uid": suid, "display_name": sname, "account": account, "mode": mode}
+            for (sname, account, mode, _style, suid) in entries
+        ]
+        _emit_result("calendars", data, ok=True, exit_code=ExitCode.OK)
+        return
+
     from eds_calendar_sync.debug import list_calendars as _list_calendars
 
-    registry = EDataServer.SourceRegistry.new_sync(None)
+    try:
+        registry = EDataServer.SourceRegistry.new_sync(None)
+    except Exception as e:
+        _fail("calendars", ExitCode.ENVIRONMENT, "eds_unavailable", str(e))
     _list_calendars(registry, console)
 
 
@@ -1277,7 +1579,7 @@ def inspect(
     registry = EDataServer.SourceRegistry.new_sync(None)
     source = registry.ref_source(calendar_uid)
     if not source:
-        console.print(f"[bold red]Error:[/] Calendar [cyan]{calendar_uid}[/] not found.")
+        err_console.print(f"[bold red]Error:[/] Calendar [cyan]{calendar_uid}[/] not found.")
         raise typer.Exit(1)
 
     console.print(f"[bold]Calendar:[/] {source.get_display_name()} [dim]({calendar_uid})[/dim]")
@@ -1365,29 +1667,40 @@ def verify(
         or global_defaults.get("personal_calendar_id")
     )
     if not work_id or not personal_id:
-        console.print("[bold red]Error:[/] Work and personal calendar IDs required.")
-        raise typer.Exit(1)
+        _fail("verify", ExitCode.USAGE, "missing_ids", "Work and personal calendar IDs required.")
 
     if from_date:
         try:
             window_start = date.fromisoformat(from_date)
         except ValueError:
-            console.print(f"[bold red]Error:[/] Invalid date: {from_date!r}")
-            raise typer.Exit(1) from None
+            _fail("verify", ExitCode.USAGE, "invalid_date", f"Invalid date: {from_date!r}")
     else:
         window_start = date.today()
     window_end = window_start + timedelta(weeks=weeks)
 
-    ok = run_verify(
-        work_calendar_id=work_id,
-        personal_calendar_id=personal_id,
-        state_db_path=_state_db_path(global_defaults),
-        console=console,
-        window_start=window_start,
-        window_end=window_end,
+    # In JSON mode the human report is a diagnostic (stderr) so stdout stays a
+    # single JSON document.
+    report_console = err_console if state.output == "json" else console
+    try:
+        ok = run_verify(
+            work_calendar_id=work_id,
+            personal_calendar_id=personal_id,
+            state_db_path=_state_db_path(global_defaults),
+            console=report_console,
+            window_start=window_start,
+            window_end=window_end,
+        )
+    except Exception as e:
+        _fail("verify", ExitCode.ENVIRONMENT, "verify_failed", str(e))
+
+    _emit_result(
+        "verify",
+        {"window_start": window_start.isoformat(), "window_end": window_end.isoformat(), "ok": ok},
+        ok=ok,
+        exit_code=ExitCode.OK if ok else ExitCode.ERROR,
     )
     if not ok:
-        raise typer.Exit(1)
+        raise typer.Exit(int(ExitCode.ERROR))
 
 
 # ---------------------------------------------------------------------------

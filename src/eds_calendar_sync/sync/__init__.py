@@ -15,6 +15,7 @@ from gi.repository import EDataServer
 from eds_calendar_sync.db import StateDatabase
 from eds_calendar_sync.eds_client import EDSCalendarClient
 from eds_calendar_sync.models import SyncConfig
+from eds_calendar_sync.models import SyncLockedError
 from eds_calendar_sync.models import SyncStats
 from eds_calendar_sync.sync.refresh import perform_clear
 from eds_calendar_sync.sync.to_personal import run_one_way_to_personal
@@ -47,11 +48,10 @@ class CalendarSynchronizer:
         try:
             fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            self.logger.warning(
-                "Sync for this calendar pair is already running (%s held) — exiting.", lock_path
-            )
             lock_file.close()
-            return self.stats
+            raise SyncLockedError(
+                f"Sync for this calendar pair is already running ({lock_path} held)"
+            ) from None
         try:
             return self._run_locked()
         finally:
