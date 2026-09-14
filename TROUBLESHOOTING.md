@@ -87,6 +87,45 @@ journalctl --user -u eds-calendar-sync.service -n 100
 # 4. EDS not running - check GNOME Calendar is set up
 ```
 
+## Systemd: "dconf will not work properly" in the journal
+
+```
+eds-calendar-sy[...]: unable to create file '/run/user/1000/dconf/user': Read-only file system.  dconf will not work properly.
+```
+
+The bundled service uses `ProtectSystem=strict`, which turns the runtime directory
+(`/run/user/<UID>`) read-only, so dconf cannot create its per-session database on each run.
+
+**Fix**: make sure the runtime directory (`%t`) is in `ReadWritePaths`:
+
+```ini
+ReadWritePaths=%h/.local/share %h/.cache/evolution %t
+```
+
+Then reload the unit:
+
+```bash
+cp systemd/eds-calendar-sync.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user restart eds-calendar-sync.timer
+```
+
+## Sync still runs the old version after changing the code
+
+The bundled service runs the **installed** `eds-calendar-sync` command
+(`%h/.local/bin/eds-calendar-sync`), not the repository's Poetry virtualenv. Editing the repo or
+making a new commit has no effect on the timer until the command is reinstalled.
+
+**Fix** (from the repository root):
+
+```bash
+pipx install --force .
+eds-calendar-sync sync --help   # confirm the expected options are present
+```
+
+Alternatively, point the service's `ExecStart` at the Poetry venv script
+(`/<repo>/.venv/bin/eds-calendar-sync`) so repository changes take effect without reinstalling.
+
 ## State Database Error: "unable to open database file"
 
 ```
@@ -108,7 +147,7 @@ parent directory:
 ReadWritePaths=%h/.local/share/eds-calendar-sync-state.db ...
 
 # Correct — parent directory gives SQLite room to create auxiliary files
-ReadWritePaths=%h/.local/share %h/.cache/evolution
+ReadWritePaths=%h/.local/share %h/.cache/evolution %t
 ```
 
 **Fix**: Update your installed service file:

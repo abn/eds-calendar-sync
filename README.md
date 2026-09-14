@@ -115,6 +115,24 @@ personal_calendar_id = 02e0b7e48f4e0dbfb2c91861a8e184a75617e193
 # start_date = 2026-01-01
 ```
 
+**Multiple pairs:** to sync more than one calendar pair from a single config, keep global
+defaults in `[calendar-sync]` and add one `[pair:<name>]` section per pair. Each pair may override
+any global key. Run a single pair with `--pair NAME`; otherwise every pair runs in sequence.
+
+```ini
+[calendar-sync]
+# Global defaults go here (e.g. start_date, keep_reminders)
+
+[pair:work]
+work_calendar_id     = EXCHANGE_UID
+personal_calendar_id = GOOGLE_UID
+
+[pair:second]
+work_calendar_id     = OTHER_EXCHANGE_UID
+personal_calendar_id = HOME_GOOGLE_UID
+sync_direction       = to-personal   # per-pair override
+```
+
 ## Usage
 
 ### Interactive First-Time Sync (Recommended)
@@ -291,6 +309,7 @@ Options for sync / refresh:
   --yes, -y                   Skip confirmation prompt (required for automation)
   --keep-reminders            Preserve VALARM reminders (stripped by default)
   --from-date YYYY-MM-DD      Only sync events with an occurrence on/after this date
+  --pair NAME                 Run only the named [pair:NAME] section from the config
 
 Options for clear:
   --work-calendar, -w UID     Work calendar EDS UID (overrides config)
@@ -299,6 +318,7 @@ Options for clear:
   --work                      Clear work calendar only (personal→work events)
   --dry-run, -n               Preview changes without applying them
   --yes, -y                   Skip confirmation prompt
+  --pair NAME                 Run only the named [pair:NAME] section from the config
 
 Options for verify:
   --work-calendar, -w UID     Work calendar EDS UID (overrides config)
@@ -447,12 +467,16 @@ Events synced from personal to work calendar (maximum privacy):
 Events created by this tool are tagged with:
 ```
 CATEGORIES: CALENDAR-SYNC-MANAGED
+CATEGORIES: CALENDAR-SYNC-SRC-<hex16>   # SHA-256 prefix of the source event UID
+CLASS: PRIVATE
 ```
 
 This allows:
 - **Safe refresh**: Tool can identify which events it created
 - **Safe clear**: Remove only managed events, preserve others
 - **State recovery**: Works even if state database is lost
+- **Orphan recovery**: `CALENDAR-SYNC-SRC-<hex16>` links a managed event back to its source event
+  so a crash between creating the event and committing its DB record does not produce a duplicate
 
 **Note**: Microsoft 365 preserves CATEGORIES but strips X-properties and COMMENT fields.
 

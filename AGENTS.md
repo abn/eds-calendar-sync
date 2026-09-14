@@ -100,36 +100,48 @@ All events written by the tool are sanitized before being written to the destina
 
 | Property | Reason |
 |----------|--------|
-| `DESCRIPTION` | Contains sensitive/private meeting content |
-| `LOCATION` | May contain sensitive addresses |
 | `ATTACH` | File attachments with potentially sensitive data |
 | `URL` | Meeting links (Teams, Zoom, etc.) |
 | `ORGANIZER` | Prevents "User is not organizer" errors (EWS error 10500) |
 | `ATTENDEE` | Prevents phantom email notifications to colleagues |
-| `VALARM` sub-components | Prevents duplicate notifications on the user's device |
+| `RECURRENCE-ID` | Makes each exception VEVENT a standalone event (Exchange rejects otherwise) |
+| `STATUS` | Prevents Exchange treating the create as a meeting response |
+| `X-*` properties | Vendor extensions (`X-MS-OLK-*`, `X-MICROSOFT-CDO-*`, …) referencing source-tenant objects |
+| `COMMENT` | M365 strips it anyway; leaving it lets Exchange use it as the body fallback (`ErrorInvalidRequest`) |
+| `VALARM` sub-components | Duplicate notifications — stripped unless `keep_reminders` is set |
+| `METHOD` (VCALENDAR level) | Prevents the create being treated as a meeting invite/cancel |
+
+`DESCRIPTION` and `LOCATION` are **not** always stripped — they are removed only in `busy` mode
+or when `private_work_sync` is enabled (see §4.2). All existing `CATEGORIES` are replaced (see
+§4.4).
 
 ### 4.2 Sanitization Modes
 
-| Mode | Used when | SUMMARY handling |
-|------|-----------|-----------------|
-| `normal` | Work → Personal | Preserved as-is |
-| `busy` | Personal → Work | Replaced with `"Busy"` |
+| Mode | Used when | SUMMARY handling | DESCRIPTION/LOCATION |
+|------|-----------|-----------------|----------------------|
+| `normal` | Work → Personal | Preserved as-is | Preserved |
+| `normal` + `private_work_sync` | Work → Personal | Replaced with `"Work Commitment"` | Stripped |
+| `busy` | Personal → Work | Replaced with `"Busy"` | Stripped |
 
 ### 4.3 Properties Preserved
 
-Everything not listed above is kept: `SUMMARY` (in `normal` mode), `DTSTART`, `DTEND`, `RRULE`,
-`EXDATE`, `STATUS`, `TRANSP`, `CLASS`, and any other properties.
+Everything not listed in §4.1 is kept: `SUMMARY` (in `normal` mode), `DTSTART`, `DTEND`, `RRULE`,
+`EXDATE`, `RDATE`, `TRANSP`, and any other non-sensitive property. `STATUS` is **not** preserved
+(it is always stripped), and `CLASS` is **not** preserved (it is overwritten — see §4.4).
 
-### 4.4 Added Properties
+### 4.4 Added / Rewritten Properties
 
 | Property | Value | Purpose |
 |----------|-------|---------|
 | `UID` | Fresh UUIDv4 | Disconnect from source tracking; avoids MS365 UID rewriting issues |
 | `CATEGORIES` | `CALENDAR-SYNC-MANAGED` | Identifies the event as managed by this tool |
+| `CATEGORIES` | `CALENDAR-SYNC-SRC-<hex16>` | SHA-256 prefix of the source UID — orphan recovery after a crash-before-commit |
+| `CLASS` | `PRIVATE` | Hides title/details from other users with read access to the target calendar |
 
 `CALENDAR-SYNC-MANAGED` is stored in the standard `CATEGORIES` property (not an X-property)
 because Microsoft 365 strips X-properties and `COMMENT` during sync, which would break managed
-event detection after a round-trip through Exchange.
+event detection after a round-trip through Exchange. `CALENDAR-SYNC-SRC-<hex16>` is added only
+when a `source_uid` is supplied (i.e. for synced events, not for ad-hoc sanitize calls).
 
 ### 4.5 Server UID Rewriting
 
@@ -212,7 +224,7 @@ property is stripped or preserved, EXDATE normalization changes, etc.).
 - Only stored for `origin='source'` (work→personal) events; personal→work events (`busy` mode)
   always produce identical output for the same personal event content.
 
-### 5.4 Fallback: Metadata Scan
+### 5.5 Fallback: Metadata Scan
 
 When `refresh` or `clear` is requested and the state database is empty (e.g. was deleted or
 migrated), the tool falls back to scanning calendars for events carrying the
@@ -301,12 +313,12 @@ modify any events. Implemented in `src/eds_calendar_sync/verify.py` (`run_verify
 
 **Algorithm:**
 
-1. Connect to both calendars and fetch all events.
+1. Connect to both calendars and fetch all events. Also auto-detect the work
+   account email (for declined-exception detection).
 2. Build `work_events` map — same logic as `run_two_way()`:
    - Master VEVENTs (no `RECURRENCE-ID`) keyed by plain UID.
-   - Rescheduled exception VEVENTs (DTSTART date ≠ RECURRENCE-ID date) added with compound
-     key `uid::RID::rid_str` (same as sync).
-   - Non-rescheduled exception VEVENTs → `work_valid_exception_dates` for EXDATE stripping.
+   - **Every** valid exception VEVENT (not managed/cancelled/free/declined) added with compound
+     key `uid::RID::rid_str` (same as sync) — including non-rescheduled exceptions.
 3. Apply the same four eligibility guards as sync (`is_managed_event`, `is_event_cancelled`,
    `is_free_time`, `has_valid_occurrences`) plus `_has_occurrence_in_window()` to produce
    `eligible_work`.
@@ -324,7 +336,7 @@ modify any events. Implemented in `src/eds_calendar_sync/verify.py` (`run_verify
 |----------|---------|
 | `MISSING` | Eligible work event has no DB record → was never synced |
 | `ORPHANED_DB` | DB record exists but `target_uid` not in personal calendar → external deletion |
-| `STALE` | `compute_hash(strip_exdates(current_work_ical))` ≠ stored `source_hash` → work changed |
+| `STALE` | `compute_hash(current_work_ical)` ≠ stored `source_hash` → work changed (hashed verbatim, **no** EXDATE stripping) |
 | `ORPHANED_PERSONAL` | Managed personal event with no DB record → crash residual |
 | `ORPHANED_SOURCE` | Managed personal event whose source work UID no longer exists |
 
@@ -382,10 +394,12 @@ eds-calendar-sync [--config PATH] [--state-db PATH] [--verbose] COMMAND [OPTIONS
 | `--yes` | `-y` | flag | off | Skip confirmation prompt |
 | `--keep-reminders` | | flag | off | Preserve VALARM reminders (stripped by default) |
 | `--from-date YYYY-MM-DD` | | str | — | Only sync events with an occurrence on/after this date |
+| `--pair NAME` | | str | — | Run only the named `[pair:NAME]` section from the config |
 
 `--to-personal` and `--to-work` are mutually exclusive. Calling `sync` with none of
 `--work-calendar`, `--personal-calendar`, `--to-personal`, `--to-work` launches the
-interactive wizard (see §6.6).
+interactive wizard (see §6.6). When the config declares multiple `[pair:*]` sections and
+no `--pair` is given, every pair is run in sequence after a single confirmation.
 
 ### Options for `clear`
 
@@ -397,6 +411,7 @@ interactive wizard (see §6.6).
 | `--work` | | flag | off | Clear work calendar only (personal→work events) |
 | `--dry-run` | `-n` | flag | off | Preview changes without writing |
 | `--yes` | `-y` | flag | off | Skip confirmation prompt |
+| `--pair NAME` | | str | — | Run only the named `[pair:NAME]` section from the config |
 
 `--personal` and `--work` are mutually exclusive; omitting both clears both calendars.
 
@@ -430,14 +445,34 @@ interactive wizard (see §6.6).
 
 ### 7.1 Config File Format
 
+Two formats are supported. Single-pair puts both IDs in `[calendar-sync]`; multi-pair keeps global
+defaults in `[calendar-sync]` and adds one `[pair:<name>]` section per pair.
+
 ```ini
-[calendar-sync]
-work_calendar_id = <EDS_SOURCE_UID>
+[calendar-sync]                        ; global defaults
+# work_calendar_id     = <EDS_SOURCE_UID>   ; single-pair: IDs go here
+# personal_calendar_id = <EDS_SOURCE_UID>
+# sync_direction       = both | to-personal | to-work
+# keep_reminders       = false
+# private_work_sync    = false
+# work_account_email   = you@example.com
+# start_date           = YYYY-MM-DD
+# state_db_path        = ~/.local/share/eds-calendar-sync-state.db
+
+[pair:work]                            ; multi-pair: one section per pair
+work_calendar_id     = <EDS_SOURCE_UID>
 personal_calendar_id = <EDS_SOURCE_UID>
-# start_date = YYYY-MM-DD   ; optional: only sync events with an occurrence on/after this date
+# sync_direction       = to-personal  ; any per-pair key overrides the global default
+# work_account_email   = you@example.com
+# keep_reminders       = false
+# private_work_sync    = false
+# start_date           = YYYY-MM-DD
 ```
 
-CLI flags override config file values. The config file is silently skipped if it does not exist.
+`[pair:<name>]` sections require `work_calendar_id` and `personal_calendar_id`. Resolution order
+is CLI > pair-level > global > built-in default. When any `[pair:*]` section exists, the
+single-pair IDs in `[calendar-sync]` are not used as a pair; run a subset with `--pair NAME`. The
+config file is silently skipped if it does not exist.
 
 
 ## 8. Output Format
