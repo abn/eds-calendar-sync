@@ -89,6 +89,7 @@ class SyncConfig:
     private_work_sync: bool = False  # Replace title/strip details for work→personal privacy
     work_account_email: str | None = None  # for PARTSTAT=DECLINED detection
     start_date: date | None = None  # only sync events with an occurrence on/after this date
+    max_changes: int | None = None  # abort before applying more than N mutations
 
 
 @dataclass

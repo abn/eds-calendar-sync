@@ -41,6 +41,34 @@ def prompt(message: str, *, non_interactive: bool, default=None, type=int):
     return typer.prompt(message, default=default, type=type)
 
 
+class BudgetedClient:
+    """Wrap an EDSCalendarClient, charging a shared ChangeBudget per mutation.
+
+    Read methods (get_all_events, get_event, connect, get_account_email, ...) are
+    delegated transparently; create/modify/remove charge first and raise
+    ChangeBudgetExceeded once the limit would be exceeded, before the write.
+    """
+
+    def __init__(self, client, budget: "ChangeBudget"):
+        self._client = client
+        self._budget = budget
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    def create_event(self, component):
+        self._budget.charge()
+        return self._client.create_event(component)
+
+    def modify_event(self, component):
+        self._budget.charge()
+        return self._client.modify_event(component)
+
+    def remove_event(self, uid):
+        self._budget.charge()
+        return self._client.remove_event(uid)
+
+
 class ChangeBudget:
     def __init__(self, limit: int | None):
         self.limit = limit

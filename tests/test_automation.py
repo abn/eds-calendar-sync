@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import pytest
 
+from eds_calendar_sync.automation import BudgetedClient
 from eds_calendar_sync.automation import ChangeBudget
 from eds_calendar_sync.automation import ChangeBudgetExceeded
 from eds_calendar_sync.automation import NonInteractiveError
@@ -101,3 +102,42 @@ def test_exception_classes_expose_code_and_message():
     assert budget.code == "change_budget_exceeded"
     assert budget.message == "over"
     assert str(budget) == "over"
+
+
+class _Recorder:
+    """Stand-in calendar client recording mutating calls."""
+
+    def __init__(self):
+        self.calls: list[tuple[str, object]] = []
+
+    def create_event(self, component):
+        self.calls.append(("create", component))
+        return "assigned-uid"
+
+    def modify_event(self, component):
+        self.calls.append(("modify", component))
+
+    def remove_event(self, uid):
+        self.calls.append(("remove", uid))
+
+    def get_all_events(self):
+        return ["evt"]
+
+
+def test_budgeted_client_charges_mutations_only():
+    recorder = _Recorder()
+    budget = ChangeBudget(2)
+    client = BudgetedClient(recorder, budget)
+
+    assert client.create_event("a") == "assigned-uid"
+    client.modify_event("b")
+    assert budget.used == 2
+
+    # Reads pass through without charging.
+    assert client.get_all_events() == ["evt"]
+    assert budget.used == 2
+
+    with pytest.raises(ChangeBudgetExceeded):
+        client.remove_event("u")
+    # The over-budget write must not reach the wrapped client.
+    assert ("remove", "u") not in recorder.calls

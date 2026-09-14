@@ -4,6 +4,7 @@ Command-line interface for EDS Calendar Sync.
 
 import logging
 import os
+import signal
 from configparser import ConfigParser
 from dataclasses import dataclass
 from datetime import date
@@ -18,6 +19,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from eds_calendar_sync.automation import ChangeBudgetExceeded
 from eds_calendar_sync.automation import NonInteractiveError
 from eds_calendar_sync.automation import confirm as _agent_confirm
 from eds_calendar_sync.db import get_all_calendar_ids
@@ -70,6 +72,8 @@ class _State:
     no_color: bool = False
     non_interactive: bool = False
     result_file: Path | None = None
+    max_changes: int | None = None
+    timeout: float | None = None
 
 
 state = _State()
@@ -215,6 +219,20 @@ def _global(
         Path | None,
         typer.Option("--result-file", help="Write the JSON result envelope to this path"),
     ] = None,
+    max_changes: Annotated[
+        int | None,
+        typer.Option(
+            "--max-changes",
+            help="Abort before applying more than N changes in total (per pair)",
+        ),
+    ] = None,
+    timeout: Annotated[
+        float | None,
+        typer.Option(
+            "--timeout",
+            help="Best-effort wall-clock limit in seconds (may not interrupt EDS calls)",
+        ),
+    ] = None,
     version: Annotated[
         bool,
         typer.Option(
@@ -241,6 +259,8 @@ def _global(
     state.no_color = no_color
     state.non_interactive = non_interactive
     state.result_file = result_file
+    state.max_changes = max_changes
+    state.timeout = timeout
     _setup_logging(verbose, quiet)
 
 
@@ -463,6 +483,7 @@ def _build_config_for_pair(
         private_work_sync=private_work_sync,
         work_account_email=work_account_email,
         start_date=start_date,
+        max_changes=state.max_changes,
     )
 
 
@@ -602,9 +623,26 @@ def _run_sync(cfg: SyncConfig, *, emit: bool = True) -> tuple[dict, ExitCode]:
     except NonInteractiveError as e:
         _fail(command, ExitCode.USAGE, e.code, e.message, emit=emit)
 
-    # -- Run -----------------------------------------------------------------
+    # -- Run (with best-effort wall-clock timeout) ---------------------------
+    alarm_armed = False
+    if state.timeout is not None and state.timeout > 0:
+
+        def _on_timeout(_signum, _frame):
+            raise TimeoutError(f"sync exceeded --timeout of {state.timeout:g}s")
+
+        try:
+            signal.signal(signal.SIGALRM, _on_timeout)
+            signal.setitimer(signal.ITIMER_REAL, float(state.timeout))
+            alarm_armed = True
+        except (ValueError, OSError):
+            alarm_armed = False
+
     try:
         stats = CalendarSynchronizer(cfg).run()
+    except ChangeBudgetExceeded as e:
+        _fail(command, ExitCode.BUDGET, e.code, e.message, emit=emit)
+    except TimeoutError as e:
+        _fail(command, ExitCode.ERROR, "timeout", str(e), emit=emit)
     except SyncLockedError as e:
         data = {"dry_run": cfg.dry_run, "locked": True}
         if emit:
@@ -625,6 +663,9 @@ def _run_sync(cfg: SyncConfig, *, emit: bool = True) -> tuple[dict, ExitCode]:
     except Exception as e:
         err_console.print_exception()
         _fail(command, ExitCode.ERROR, "unexpected_error", str(e), emit=emit)
+    finally:
+        if alarm_armed:
+            signal.setitimer(signal.ITIMER_REAL, 0)
 
     exit_code = ExitCode.ERROR if stats.errors else ExitCode.OK
     data = {

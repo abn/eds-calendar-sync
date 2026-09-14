@@ -77,6 +77,16 @@ class CalendarSynchronizer:
                 self.logger.debug("Auto-detected work account email: %s", detected)
                 self.config.work_account_email = detected
 
+        # Bound the blast radius when requested: a shared per-run budget wraps
+        # both clients and refuses the write that would exceed --max-changes.
+        if self.config.max_changes is not None:
+            from eds_calendar_sync.automation import BudgetedClient
+            from eds_calendar_sync.automation import ChangeBudget
+
+            budget = ChangeBudget(self.config.max_changes)
+            work_client = BudgetedClient(work_client, budget)
+            personal_client = BudgetedClient(personal_client, budget)
+
         with StateDatabase(
             self.config.state_db_path,
             self.config.work_calendar_id,
