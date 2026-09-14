@@ -363,11 +363,23 @@ eds-calendar-sync [--config PATH] [--state-db PATH] [--verbose] COMMAND [OPTIONS
 
 ### Global options
 
+Global options must precede the subcommand (e.g. `eds-calendar-sync --output json status`).
+This matches the existing `--verbose` placement.
+
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `--config` / `-c PATH` | path | `~/.config/eds-calendar-sync.conf` | INI config file |
-| `--state-db PATH` | path | `~/.local/share/eds-calendar-sync-state.db` | SQLite state DB |
+| `--config` / `-c PATH` | path | `$EDS_CALENDAR_SYNC_CONFIG`, else `$XDG_CONFIG_HOME/...`, else `~/.config/...` | INI config file |
+| `--state-db PATH` | path | `$EDS_CALENDAR_SYNC_STATE_DB`, else `$XDG_DATA_HOME/...`, else `~/.local/share/...` | SQLite state DB |
 | `--verbose` / `-v` | flag | off | Enable debug logging |
+| `--output {rich,json}` | str | `rich` | `json` emits one JSON envelope on stdout |
+| `--quiet` | flag | off | Suppress non-error diagnostics (never data/errors) |
+| `--no-color` | flag | off | Disable ANSI colour (also honours `NO_COLOR`) |
+| `--non-interactive` | flag | off | Never prompt; fail with USAGE if a prompt would be needed. Does **not** imply `--yes` |
+| `--result-file PATH` | path | — | Atomically write the JSON envelope to this path |
+| `--version` | flag | — | Print the version and exit |
+
+Paths resolve as CLI > env (`EDS_CALENDAR_SYNC_CONFIG` / `EDS_CALENDAR_SYNC_STATE_DB`) >
+config `state_db_path` > XDG/legacy default.
 
 ### Subcommands
 
@@ -477,8 +489,9 @@ config file is silently skipped if it does not exist.
 
 ## 8. Output Format
 
-Rich-formatted output via `rich` panels and tables. Sync results are displayed in a panel at the
-end of every run:
+Human output (default `--output rich`) uses `rich` panels and tables on **stdout**; logs and
+diagnostics go to **stderr**, so a machine-readable stream is never interleaved with log lines.
+The sync result panel:
 
 ```
 ╭──────── Results ────────╮
@@ -489,10 +502,32 @@ end of every run:
 ╰─────────────────────────╯
 ```
 
-Log output (INFO/DEBUG from sync modules) is rendered via `rich.logging.RichHandler`.
+**Machine output (`--output json`)** emits exactly one JSON envelope on stdout:
 
-Exit code is `0` on success, `1` if any errors occurred or on fatal failure, `130` on
-`KeyboardInterrupt`.
+```json
+{"schema_version":1,"run_id":"<hex>","command":"sync","ok":true,"exit_code":0,
+ "error":null,"data":{...}}
+```
+
+`data` is `null` on a hard error and command-specific otherwise. For `sync`/`refresh`/`clear`,
+`data` is `{"dry_run":bool,"pairs":[{"pair","direction","locked","added","modified","deleted",
+"errors"}]}`. `--result-file PATH` writes the same envelope atomically.
+
+### Exit codes
+
+| Code | Meaning |
+|------|---------|
+| `0` | Success (including an idempotent no-op run) |
+| `1` | Generic error |
+| `2` | Usage/config error (bad flags, invalid config, a prompt required under `--non-interactive`) |
+| `3` | Environment error (EDS unreachable, calendar UID not found, state DB not writable) |
+| `4` | Partial failure (at least one pair errored) |
+| `5` | Change budget exceeded (reserved for `--max-changes`) |
+| `75` | Pair lock held by another run (retryable; `EX_TEMPFAIL`) |
+| `130` | Interrupted (Ctrl-C) |
+
+With several pairs the exit code is the worst outcome, by precedence
+`ENVIRONMENT > LOCKED > BUDGET > ERROR > PARTIAL > OK`.
 
 
 ## 9. Development Tooling

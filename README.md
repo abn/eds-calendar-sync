@@ -285,10 +285,16 @@ eds-calendar-sync refresh --yes
 ```
 eds-calendar-sync [--config PATH] [--state-db PATH] [--verbose] COMMAND
 
-Global options:
-  --config, -c PATH     Config file path (default: ~/.config/eds-calendar-sync.conf)
-  --state-db PATH       State database path (default: ~/.local/share/eds-calendar-sync-state.db)
+Global options (before the subcommand):
+  --config, -c PATH     Config file path (env: EDS_CALENDAR_SYNC_CONFIG; else XDG/legacy)
+  --state-db PATH       State database path (env: EDS_CALENDAR_SYNC_STATE_DB; else XDG/legacy)
   --verbose, -v         Enable verbose debug output
+  --output {rich,json}  'json' emits one machine-readable envelope on stdout
+  --quiet               Suppress non-error diagnostics
+  --no-color            Disable ANSI colour (also honours NO_COLOR)
+  --non-interactive     Never prompt; fail instead (does not imply --yes)
+  --result-file PATH    Atomically write the JSON envelope to this path
+  --version             Print the version and exit
 
 Commands:
   sync        Synchronise calendars (bidirectional by default)
@@ -325,6 +331,30 @@ Options for verify:
   --personal-calendar, -p UID Personal calendar EDS UID (overrides config)
   --weeks N                   Number of weeks to audit (default: 4)
   --from-date YYYY-MM-DD      Start of the audit window (default: today)
+```
+
+### Automation and exit codes
+
+Global options go **before** the subcommand. With `--output json`, stdout is exactly one JSON
+envelope and logs go to stderr. Exit codes:
+
+| Code | Meaning |
+|---|---|
+| `0` | Success (including an idempotent no-op) |
+| `1` | Generic error |
+| `2` | Usage/config error (or a prompt required under `--non-interactive`) |
+| `3` | Environment error (EDS unreachable, UID missing, DB not writable) |
+| `4` | Partial failure (at least one pair errored) |
+| `75` | Lock held by another run (retry later) |
+| `130` | Interrupted |
+
+`--non-interactive` never prompts and **never implies `--yes`**; pair it with `--yes` for
+unattended mutations, or it exits `2` if a confirmation would be required.
+
+```bash
+# Inspect, then apply, from a script
+eds-calendar-sync --output json sync --dry-run
+eds-calendar-sync --output json --non-interactive --yes sync
 ```
 
 ## Systemd Timer Setup

@@ -73,6 +73,18 @@ Error: Cannot prompt for confirmation in non-interactive mode. Use --yes to proc
 eds-calendar-sync sync --work-calendar UID --personal-calendar UID --yes
 ```
 
+`--non-interactive` (global, before the subcommand) makes this explicit: it never prompts and
+exits with code `2` (USAGE) if a confirmation would be required. It does **not** imply `--yes`, so
+pair the two for unattended runs:
+
+```bash
+eds-calendar-sync --non-interactive --yes sync
+```
+
+For machine-readable automation, `--output json` writes one envelope to stdout and logs to stderr;
+a run blocked by another in-progress sync that holds the pair lock exits with code `75`
+(retryable).
+
 ## Systemd Service Fails
 
 ```bash
