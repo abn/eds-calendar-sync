@@ -294,8 +294,11 @@ Global options (before the subcommand):
   --no-color            Disable ANSI colour (also honours NO_COLOR)
   --non-interactive     Never prompt; fail instead (does not imply --yes)
   --result-file PATH    Atomically write the JSON envelope to this path
-  --max-changes N       Refuse the write that would exceed N mutations (per pair)
+  --max-changes N       Refuse the write that would exceed N mutations (aggregate)
   --timeout SECONDS     Best-effort wall-clock limit on the sync run
+  --log-file PATH       Append diagnostics to this file as well as stderr
+  --log-format {text,json}  One JSON log object per line (includes run_id)
+  --progress            Emit a liveness heartbeat to stderr during sync
   --version             Print the version and exit
 
 Commands:
@@ -363,6 +366,11 @@ unattended mutations, or it exits `2` if a confirmation would be required.
 eds-calendar-sync --output json sync --dry-run
 eds-calendar-sync --output json --non-interactive --yes sync
 ```
+
+`--log-format json` writes one JSON object per stderr line (each carrying the same `run_id` as the
+envelope), `--log-file PATH` also appends diagnostics to a file, `--progress` emits a liveness
+heartbeat during long runs, `--max-changes N` refuses the write that would exceed N mutations, and
+`--timeout SECONDS` bounds the run best-effort.
 
 ## Systemd Timer Setup
 

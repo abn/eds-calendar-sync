@@ -376,8 +376,11 @@ This matches the existing `--verbose` placement.
 | `--no-color` | flag | off | Disable ANSI colour (also honours `NO_COLOR`) |
 | `--non-interactive` | flag | off | Never prompt; fail with USAGE if a prompt would be needed. Does **not** imply `--yes` |
 | `--result-file PATH` | path | — | Atomically write the JSON envelope to this path |
-| `--max-changes N` | int | — | Refuse the write that would exceed N mutations (per pair); exit `5` |
+| `--max-changes N` | int | — | Refuse the write that would exceed N mutations (aggregate across pairs); exit `5` |
 | `--timeout SECONDS` | float | — | Best-effort wall-clock limit on the engine run |
+| `--log-file PATH` | path | — | Append diagnostics to this file as well as stderr |
+| `--log-format {text,json}` | str | `text` | `json` emits one JSON object per log line (includes `run_id`) |
+| `--progress` | flag | off | Emit a liveness heartbeat to stderr every 15 s during sync |
 | `--version` | flag | — | Print the version and exit |
 
 Paths resolve as CLI > env (`EDS_CALENDAR_SYNC_CONFIG` / `EDS_CALENDAR_SYNC_STATE_DB`) >
@@ -517,7 +520,8 @@ The sync result panel:
 
 `data` is `null` on a hard error and command-specific otherwise. For `sync`/`refresh`/`clear`,
 `data` is `{"dry_run":bool,"pairs":[{"pair","direction","locked","added","modified","deleted",
-"errors"}]}`. `--result-file PATH` writes the same envelope atomically.
+"errors"}]}`. `--result-file PATH` writes the same envelope atomically. `run_id` is echoed in every
+`--log-format json` log line, so logs and the envelope can be correlated.
 
 ### Exit codes
 

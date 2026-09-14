@@ -26,10 +26,13 @@ from eds_calendar_sync.sync.two_way import run_two_way
 class CalendarSynchronizer:
     """Main synchronization engine."""
 
-    def __init__(self, config: SyncConfig):
+    def __init__(self, config: SyncConfig, budget=None):
         self.config = config
         self.logger = logging.getLogger(__name__)
         self.stats = SyncStats()
+        # Optional shared ChangeBudget (used to aggregate --max-changes across
+        # several pairs run in one process).
+        self.budget = budget
 
     def _pair_lock_path(self) -> Path:
         def _h(s: str) -> str:
@@ -77,13 +80,17 @@ class CalendarSynchronizer:
                 self.logger.debug("Auto-detected work account email: %s", detected)
                 self.config.work_account_email = detected
 
-        # Bound the blast radius when requested: a shared per-run budget wraps
-        # both clients and refuses the write that would exceed --max-changes.
-        if self.config.max_changes is not None:
-            from eds_calendar_sync.automation import BudgetedClient
+        # Bound the blast radius when requested: a budget wraps both clients and
+        # refuses the write that would exceed --max-changes.  An explicit budget
+        # (shared across pairs) takes precedence over one derived from config.
+        budget = self.budget
+        if budget is None and self.config.max_changes is not None:
             from eds_calendar_sync.automation import ChangeBudget
 
             budget = ChangeBudget(self.config.max_changes)
+        if budget is not None:
+            from eds_calendar_sync.automation import BudgetedClient
+
             work_client = BudgetedClient(work_client, budget)
             personal_client = BudgetedClient(personal_client, budget)
 

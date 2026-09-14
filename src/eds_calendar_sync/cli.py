@@ -5,6 +5,8 @@ Command-line interface for EDS Calendar Sync.
 import logging
 import os
 import signal
+import threading
+import time
 from configparser import ConfigParser
 from dataclasses import dataclass
 from datetime import date
@@ -74,6 +76,11 @@ class _State:
     result_file: Path | None = None
     max_changes: int | None = None
     timeout: float | None = None
+    log_file: Path | None = None
+    log_format: str = "text"
+    progress: bool = False
+    run_id: str = ""
+    budget: object | None = None
 
 
 state = _State()
@@ -127,9 +134,10 @@ def _emit_result(
     """Emit the machine-readable envelope (json mode) and/or write --result-file."""
     if state.output != "json" and state.result_file is None:
         return
-    payload = Envelope(
-        command=command, ok=ok, exit_code=int(exit_code), error=error, data=data
-    ).to_dict()
+    env = Envelope(command=command, ok=ok, exit_code=int(exit_code), error=error, data=data)
+    if state.run_id:
+        env.run_id = state.run_id
+    payload = env.to_dict()
     if state.output == "json":
         emit_json(payload)
     _write_result_file(payload)
@@ -147,6 +155,20 @@ def _fail(
         _emit_result(command, None, ok=False, exit_code=exit_code, error=json_error(code, message))
     err_console.print(f"[bold red]Error:[/] {message}")
     raise typer.Exit(int(exit_code))
+
+
+def _start_heartbeat(interval: float = 15.0) -> threading.Event:
+    """Log a liveness line to stderr every interval seconds until the stop event is set."""
+    stop = threading.Event()
+    started = time.monotonic()
+    logger = logging.getLogger("eds_calendar_sync.cli")
+
+    def _beat() -> None:
+        while not stop.wait(interval):
+            logger.info("sync still running (%.0fs)", time.monotonic() - started)
+
+    threading.Thread(target=_beat, daemon=True).start()
+    return stop
 
 
 def _prop_value(vevent, kind) -> str | None:
@@ -233,6 +255,18 @@ def _global(
             help="Best-effort wall-clock limit in seconds (may not interrupt EDS calls)",
         ),
     ] = None,
+    log_file: Annotated[
+        Path | None,
+        typer.Option("--log-file", help="Append diagnostics to this file as well as stderr"),
+    ] = None,
+    log_format: Annotated[
+        str,
+        typer.Option("--log-format", help="Diagnostic format: 'text' or 'json'"),
+    ] = "text",
+    progress: Annotated[
+        bool,
+        typer.Option("--progress", help="Emit periodic heartbeat lines to stderr during sync"),
+    ] = False,
     version: Annotated[
         bool,
         typer.Option(
@@ -246,10 +280,17 @@ def _global(
     if output not in ("rich", "json"):
         Console(stderr=True).print(f"[bold red]Error:[/] invalid --output: {output!r}")
         raise typer.Exit(int(ExitCode.USAGE))
+    if log_format not in ("text", "json"):
+        Console(stderr=True).print(f"[bold red]Error:[/] invalid --log-format: {log_format!r}")
+        raise typer.Exit(int(ExitCode.USAGE))
 
     global console, err_console
     console = Console(no_color=no_color)
     err_console = Console(stderr=True, no_color=no_color)
+
+    import uuid
+
+    from eds_calendar_sync.automation import ChangeBudget
 
     state.config_path = config
     state.state_db = state_db
@@ -261,7 +302,13 @@ def _global(
     state.result_file = result_file
     state.max_changes = max_changes
     state.timeout = timeout
-    _setup_logging(verbose, quiet)
+    state.log_file = log_file
+    state.log_format = log_format
+    state.progress = progress
+    state.run_id = uuid.uuid4().hex
+    # One budget per process so --max-changes aggregates across all pairs.
+    state.budget = ChangeBudget(max_changes) if max_changes is not None else None
+    _setup_logging(verbose, quiet, state.run_id, log_file, log_format)
 
 
 # ---------------------------------------------------------------------------
@@ -269,19 +316,76 @@ def _global(
 # ---------------------------------------------------------------------------
 
 
-def _setup_logging(verbose: bool, quiet: bool = False) -> None:
+class _RunIdFilter(logging.Filter):
+    """Attach the current run id to every log record."""
+
+    def __init__(self, run_id: str):
+        super().__init__()
+        self.run_id = run_id
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.run_id = self.run_id
+        return True
+
+
+class _JsonFormatter(logging.Formatter):
+    """One JSON object per log line, including the run id."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        import json as _json
+
+        payload = {
+            "ts": self.formatTime(record, "%Y-%m-%dT%H:%M:%S"),
+            "level": record.levelname,
+            "logger": record.name,
+            "run_id": getattr(record, "run_id", ""),
+            "message": record.getMessage(),
+        }
+        if record.exc_info:
+            payload["exc"] = self.formatException(record.exc_info)
+        return _json.dumps(payload)
+
+
+def _setup_logging(
+    verbose: bool,
+    quiet: bool = False,
+    run_id: str = "",
+    log_file: Path | None = None,
+    log_format: str = "text",
+) -> None:
     if verbose:
         level = logging.DEBUG
     elif quiet:
         level = logging.WARNING
     else:
         level = logging.INFO
-    logging.basicConfig(
-        level=level,
-        format="%(message)s",
-        datefmt="[%X]",
-        handlers=[RichHandler(rich_tracebacks=True, show_path=False, console=err_console)],
-    )
+
+    run_filter = _RunIdFilter(run_id)
+    handlers: list[logging.Handler] = []
+    if log_format == "json":
+        stream_handler = logging.StreamHandler()  # defaults to stderr
+        stream_handler.setFormatter(_JsonFormatter())
+        handlers.append(stream_handler)
+    else:
+        handlers.append(RichHandler(rich_tracebacks=True, show_path=False, console=err_console))
+    if log_file is not None:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        file_handler = logging.FileHandler(log_file)
+        if log_format == "json":
+            file_handler.setFormatter(_JsonFormatter())
+        else:
+            file_handler.setFormatter(
+                logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+            )
+        handlers.append(file_handler)
+
+    for handler in handlers:
+        handler.addFilter(run_filter)
+
+    root = logging.getLogger()
+    root.handlers.clear()
+    root.setLevel(level)
+    root.handlers[:] = handlers
 
 
 def _load_config_file(config_path: Path) -> dict[str, str]:
@@ -310,8 +414,12 @@ def _parse_start_date(value) -> date | None:
     try:
         return date.fromisoformat(text)
     except ValueError:
-        err_console.print(f"[bold red]Error:[/] invalid start date {text!r} (expected YYYY-MM-DD)")
-        raise typer.Exit(1) from None
+        _fail(
+            "",
+            ExitCode.USAGE,
+            "invalid_date",
+            f"invalid start date {text!r} (expected YYYY-MM-DD)",
+        )
 
 
 def _resolve_start_date(
@@ -357,11 +465,12 @@ def _load_app_config(
         work_id = sec.get("work_calendar_id") or global_defaults.get("work_calendar_id")
         personal_id = sec.get("personal_calendar_id") or global_defaults.get("personal_calendar_id")
         if not work_id or not personal_id:
-            err_console.print(
-                f"[bold red]Error:[/] [pair:{pair_name}] must have "
-                "[cyan]work_calendar_id[/] and [cyan]personal_calendar_id[/]."
+            _fail(
+                "",
+                ExitCode.USAGE,
+                "invalid_config",
+                f"[pair:{pair_name}] must have work_calendar_id and personal_calendar_id",
             )
-            raise typer.Exit(1)
 
         raw_direction = sec.get("sync_direction")
         raw_email = sec.get("work_account_email") or None
@@ -513,11 +622,13 @@ def _build_config(
         personal_id = personal_id or pairs[0].personal_calendar_id
 
     if not work_id or not personal_id:
-        err_console.print(
-            "[bold red]Error:[/] Work and personal calendar IDs must be provided via "
-            "[cyan]--work-calendar[/]/[cyan]--personal-calendar[/] or in the config file."
+        _fail(
+            "",
+            ExitCode.USAGE,
+            "missing_ids",
+            "Work and personal calendar IDs must be provided via "
+            "--work-calendar/--personal-calendar or the config file",
         )
-        raise typer.Exit(1)
 
     pair = CalendarPairConfig(
         name="default",
@@ -623,7 +734,7 @@ def _run_sync(cfg: SyncConfig, *, emit: bool = True) -> tuple[dict, ExitCode]:
     except NonInteractiveError as e:
         _fail(command, ExitCode.USAGE, e.code, e.message, emit=emit)
 
-    # -- Run (with best-effort wall-clock timeout) ---------------------------
+    # -- Run (with best-effort wall-clock timeout + optional heartbeat) ------
     alarm_armed = False
     if state.timeout is not None and state.timeout > 0:
 
@@ -637,8 +748,9 @@ def _run_sync(cfg: SyncConfig, *, emit: bool = True) -> tuple[dict, ExitCode]:
         except (ValueError, OSError):
             alarm_armed = False
 
+    heartbeat = _start_heartbeat() if state.progress else None
     try:
-        stats = CalendarSynchronizer(cfg).run()
+        stats = CalendarSynchronizer(cfg, budget=state.budget).run()
     except ChangeBudgetExceeded as e:
         _fail(command, ExitCode.BUDGET, e.code, e.message, emit=emit)
     except TimeoutError as e:
@@ -664,6 +776,8 @@ def _run_sync(cfg: SyncConfig, *, emit: bool = True) -> tuple[dict, ExitCode]:
         err_console.print_exception()
         _fail(command, ExitCode.ERROR, "unexpected_error", str(e), emit=emit)
     finally:
+        if heartbeat is not None:
+            heartbeat.set()
         if alarm_armed:
             signal.setitimer(signal.ITIMER_REAL, 0)
 
@@ -773,18 +887,19 @@ def _run_multi_pair(
     from_date: str | None = None,
 ) -> None:
     """Run sync/refresh/clear across one or more named pairs from the config."""
+    command = "clear" if clear else ("refresh" if refresh else "sync")
     if pair_name is not None:
         matches = [p for p in pairs if p.name == pair_name]
         if not matches:
             available = ", ".join(p.name for p in pairs)
-            console.print(
-                f"[bold red]Error:[/] No pair named [cyan]{pair_name!r}[/] in config. "
-                f"Available: {available}"
+            _fail(
+                command,
+                ExitCode.USAGE,
+                "unknown_pair",
+                f"No pair named {pair_name!r} in config. Available: {available}",
             )
-            raise typer.Exit(1)
         pairs = matches
 
-    command = "clear" if clear else ("refresh" if refresh else "sync")
     multi = len(pairs) > 1
 
     # Multiple pairs: show a summary table, confirm once, run sequentially.
@@ -849,11 +964,17 @@ def _run_multi_pair(
             exit_codes.append(code)
 
     overall = worst(exit_codes) if exit_codes else ExitCode.OK
+    aggregate_error = (
+        None
+        if overall == ExitCode.OK
+        else json_error("pair_failed", f"one or more pairs failed (worst exit {int(overall)})")
+    )
     _emit_result(
         command,
         {"dry_run": dry_run, "pairs": pair_results},
         ok=overall == ExitCode.OK,
         exit_code=overall,
+        error=aggregate_error,
     )
 
     if overall != ExitCode.OK:
@@ -1137,8 +1258,7 @@ def _pick_calendar(
     if allow_skip and choice == 0:
         return None
     if choice < 1 or choice > n:
-        err_console.print("[bold red]Error:[/] Invalid selection.")
-        raise typer.Exit(1)
+        _fail("", ExitCode.USAGE, "invalid_selection", "Invalid selection.")
     return entries[choice - 1][4]
 
 
@@ -1159,8 +1279,7 @@ def _interactive_sync_setup() -> tuple[str, str, str]:
 
     _, eds_entries = _load_eds_calendars()
     if not eds_entries:
-        err_console.print("[bold red]Error:[/] No EDS calendars found.")
-        raise typer.Exit(1)
+        _fail("", ExitCode.ENVIRONMENT, "eds_unavailable", "No EDS calendars found.")
 
     uid_to_idx = {suid: i + 1 for i, (_, _, _, _, suid) in enumerate(eds_entries)}
 
@@ -1199,8 +1318,7 @@ def _interactive_sync_setup() -> tuple[str, str, str]:
     dir_choice = typer.prompt("Select direction [1-3]", type=int, default=1)
     direction = {1: "both", 2: "to-personal", 3: "to-work"}.get(dir_choice)
     if direction is None:
-        err_console.print("[bold red]Error:[/] Invalid selection.")
-        raise typer.Exit(1)
+        _fail("", ExitCode.USAGE, "invalid_selection", "Invalid selection.")
 
     console.print()
     return work_id, personal_id, direction
@@ -1244,8 +1362,12 @@ def migrate(
     """
     state_db_path = _state_db_path()
     if not state_db_path.exists():
-        err_console.print(f"[bold red]Error:[/] State database not found: {state_db_path}")
-        raise typer.Exit(1)
+        _fail(
+            "migrate",
+            ExitCode.ENVIRONMENT,
+            "state_db_missing",
+            f"State database not found: {state_db_path}",
+        )
 
     # ---- Audit mode (no arguments) ----------------------------------------
     if old is None:
@@ -1351,8 +1473,7 @@ def migrate(
     if new is None:
         _, eds_entries = _load_eds_calendars()
         if not eds_entries:
-            err_console.print("[bold red]Error:[/] No EDS calendars found.")
-            raise typer.Exit(1)
+            _fail("migrate", ExitCode.ENVIRONMENT, "eds_unavailable", "No EDS calendars found.")
         _print_picker_table(eds_entries)
         console.print()
         new = _pick_calendar(eds_entries)
