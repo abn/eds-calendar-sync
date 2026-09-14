@@ -4,6 +4,8 @@ Post-sync audit: verify that expected events appear in both calendars.
 
 import logging
 import re
+from dataclasses import dataclass
+from dataclasses import field
 from datetime import date
 from pathlib import Path
 
@@ -30,6 +32,16 @@ from eds_calendar_sync.sync.utils import is_free_time
 from eds_calendar_sync.sync.utils import parse_component
 
 _logger = logging.getLogger(__name__)
+
+
+@dataclass
+class VerifyResult:
+    ok: bool
+    window_start: date
+    window_end: date
+    counts: dict[str, int] = field(default_factory=dict)
+    issues: list[dict] = field(default_factory=list)
+
 
 # Duplicate private regex constants from utils.py to avoid importing private names.
 _RRULE_UNTIL_RE = re.compile(r"UNTIL=(\d{8})")
@@ -176,21 +188,19 @@ def _short_uid(uid: str, max_len: int = 40) -> str:
     return uid[:max_len] + "…"
 
 
-def run_verify(
+def collect_verify_result(
     work_calendar_id: str,
     personal_calendar_id: str,
     state_db_path: Path,
     console: Console,
     window_start: date,
     window_end: date,
-) -> bool:
-    """Verify sync completeness between work and personal calendars.
+) -> VerifyResult:
+    """Collect verify findings between work and personal calendars.
 
     Fetches events from both calendars, applies the same eligibility guards
-    as sync, cross-references the state DB, and reports issues.
-
-    Returns True if all eligible work events are confirmed in the personal
-    calendar (exit code 0), False if any issues are found (exit code 1).
+    as sync, cross-references the state DB, and returns a structured result.
+    The human-readable info panel is printed; issue tables are not.
     """
     # ------------------------------------------------------------------
     # Step 1 — Connect & fetch
@@ -403,14 +413,123 @@ def run_verify(
             p2w_ok_count += 1
 
     # ------------------------------------------------------------------
-    # Step 7 — Display results
+    # Step 7 — Build structured result
     # ------------------------------------------------------------------
     total_eligible = len(eligible_work)
-    issues = bool(
-        missing or orphaned_db or stale or orphaned_personal or orphaned_source or p2w_target_gone
+
+    issues: list[dict] = []
+    for uid, comp in missing:
+        issues.append(
+            {
+                "category": "MISSING",
+                "summary": _get_summary(comp),
+                "date": _get_date_str(comp),
+                "uid": uid,
+                "personal_uid": None,
+            }
+        )
+    for uid, comp, personal_uid in orphaned_db:
+        issues.append(
+            {
+                "category": "ORPHANED_DB",
+                "summary": _get_summary(comp),
+                "date": _get_date_str(comp),
+                "uid": uid,
+                "personal_uid": personal_uid,
+            }
+        )
+    for uid, comp, personal_uid in stale:
+        issues.append(
+            {
+                "category": "STALE",
+                "summary": _get_summary(comp),
+                "date": _get_date_str(comp),
+                "uid": uid,
+                "personal_uid": personal_uid,
+            }
+        )
+    for personal_uid, comp in orphaned_personal:
+        issues.append(
+            {
+                "category": "ORPHANED_PERSONAL",
+                "summary": _get_summary(comp),
+                "date": _get_date_str(comp),
+                "uid": personal_uid,
+                "personal_uid": personal_uid,
+            }
+        )
+    for personal_uid, comp, expected_work_uid in orphaned_source:
+        issues.append(
+            {
+                "category": "ORPHANED_SOURCE",
+                "summary": _get_summary(comp),
+                "date": _get_date_str(comp),
+                "uid": expected_work_uid,
+                "personal_uid": personal_uid,
+            }
+        )
+    for personal_uid, comp, work_target_uid in p2w_target_gone:
+        issues.append(
+            {
+                "category": "P2W_TARGET_GONE",
+                "summary": _get_summary(comp),
+                "date": _get_date_str(comp),
+                "uid": work_target_uid,
+                "personal_uid": personal_uid,
+            }
+        )
+
+    counts = {
+        "ok": ok_count,
+        "missing": len(missing),
+        "orphaned_db": len(orphaned_db),
+        "stale": len(stale),
+        "orphaned_personal": len(orphaned_personal),
+        "orphaned_source": len(orphaned_source),
+        "p2w_target_gone": len(p2w_target_gone),
+        "eligible": total_eligible,
+        "p2w_ok": p2w_ok_count,
+        "p2w_total": p2w_total,
+    }
+
+    return VerifyResult(
+        ok=not issues,
+        window_start=window_start,
+        window_end=window_end,
+        counts=counts,
+        issues=issues,
     )
 
-    if not issues:
+
+def run_verify(
+    work_calendar_id: str,
+    personal_calendar_id: str,
+    state_db_path: Path,
+    console: Console,
+    window_start: date,
+    window_end: date,
+) -> bool:
+    """Verify sync completeness between work and personal calendars.
+
+    Fetches events from both calendars, applies the same eligibility guards
+    as sync, cross-references the state DB, and reports issues.
+
+    Returns True if all eligible work events are confirmed in the personal
+    calendar (exit code 0), False if any issues are found (exit code 1).
+    """
+    result = collect_verify_result(
+        work_calendar_id,
+        personal_calendar_id,
+        state_db_path,
+        console,
+        window_start,
+        window_end,
+    )
+    counts = result.counts
+    total_eligible = counts["eligible"]
+    p2w_total = counts["p2w_total"]
+
+    if result.ok:
         console.print(
             f"[bold green]✓[/] All [bold]{total_eligible}[/bold] work event(s) "
             f"confirmed in personal calendar."
@@ -420,8 +539,13 @@ def run_verify(
                 f"[bold green]✓[/] All [bold]{p2w_total}[/bold] personal event(s) "
                 f"confirmed synced to work calendar."
             )
-        return True
+        return result.ok
 
+    by_category: dict[str, list[dict]] = {}
+    for issue in result.issues:
+        by_category.setdefault(issue["category"], []).append(issue)
+
+    missing = by_category.get("MISSING", [])
     if missing:
         t = Table(
             title="[bold red]MISSING[/] — eligible work events never synced to personal",
@@ -431,10 +555,11 @@ def run_verify(
         t.add_column("Summary", overflow="fold", min_width=30)
         t.add_column("Date", width=12)
         t.add_column("Work UID", overflow="fold")
-        for uid, comp in missing:
-            t.add_row(_get_summary(comp), _get_date_str(comp), _short_uid(uid))
+        for issue in missing:
+            t.add_row(issue["summary"], issue["date"], _short_uid(issue["uid"]))
         console.print(t)
 
+    orphaned_db = by_category.get("ORPHANED_DB", [])
     if orphaned_db:
         t = Table(
             title="[bold yellow]ORPHANED_DB[/] — DB record exists but personal event was deleted",
@@ -445,15 +570,16 @@ def run_verify(
         t.add_column("Date", width=12)
         t.add_column("Work UID", overflow="fold")
         t.add_column("Expected personal UID", overflow="fold")
-        for uid, comp, personal_uid in orphaned_db:
+        for issue in orphaned_db:
             t.add_row(
-                _get_summary(comp),
-                _get_date_str(comp),
-                _short_uid(uid),
-                _short_uid(personal_uid),
+                issue["summary"],
+                issue["date"],
+                _short_uid(issue["uid"]),
+                _short_uid(issue["personal_uid"]),
             )
         console.print(t)
 
+    stale = by_category.get("STALE", [])
     if stale:
         t = Table(
             title="[bold cyan]STALE[/] — work event changed since last sync",
@@ -464,15 +590,16 @@ def run_verify(
         t.add_column("Date", width=12)
         t.add_column("Work UID", overflow="fold")
         t.add_column("Personal UID", overflow="fold")
-        for uid, comp, personal_uid in stale:
+        for issue in stale:
             t.add_row(
-                _get_summary(comp),
-                _get_date_str(comp),
-                _short_uid(uid),
-                _short_uid(personal_uid),
+                issue["summary"],
+                issue["date"],
+                _short_uid(issue["uid"]),
+                _short_uid(issue["personal_uid"]),
             )
         console.print(t)
 
+    orphaned_personal = by_category.get("ORPHANED_PERSONAL", [])
     if orphaned_personal:
         t = Table(
             title="[bold magenta]ORPHANED_PERSONAL[/] — managed personal event with no DB record",
@@ -482,10 +609,11 @@ def run_verify(
         t.add_column("Summary", overflow="fold", min_width=30)
         t.add_column("Date", width=12)
         t.add_column("Personal UID", overflow="fold")
-        for personal_uid, comp in orphaned_personal:
-            t.add_row(_get_summary(comp), _get_date_str(comp), _short_uid(personal_uid))
+        for issue in orphaned_personal:
+            t.add_row(issue["summary"], issue["date"], _short_uid(issue["uid"]))
         console.print(t)
 
+    orphaned_source = by_category.get("ORPHANED_SOURCE", [])
     if orphaned_source:
         t = Table(
             title="[bold red]ORPHANED_SOURCE[/] — work source deleted but personal copy remains",
@@ -496,15 +624,16 @@ def run_verify(
         t.add_column("Date", width=12)
         t.add_column("Personal UID", overflow="fold")
         t.add_column("Expected work UID", overflow="fold")
-        for personal_uid, comp, expected_work_uid in orphaned_source:
+        for issue in orphaned_source:
             t.add_row(
-                _get_summary(comp),
-                _get_date_str(comp),
-                _short_uid(personal_uid),
-                _short_uid(expected_work_uid),
+                issue["summary"],
+                issue["date"],
+                _short_uid(issue["personal_uid"]),
+                _short_uid(issue["uid"]),
             )
         console.print(t)
 
+    p2w_target_gone = by_category.get("P2W_TARGET_GONE", [])
     if p2w_target_gone:
         t = Table(
             title="[bold red]P2W_TARGET_GONE[/] — work copy deleted for a personal event",
@@ -515,26 +644,28 @@ def run_verify(
         t.add_column("Date", width=12)
         t.add_column("Personal UID", overflow="fold")
         t.add_column("Expected work UID", overflow="fold")
-        for personal_uid, comp, work_target_uid in p2w_target_gone:
+        for issue in p2w_target_gone:
             t.add_row(
-                _get_summary(comp),
-                _get_date_str(comp),
-                _short_uid(personal_uid),
-                _short_uid(work_target_uid),
+                issue["summary"],
+                issue["date"],
+                _short_uid(issue["personal_uid"]),
+                _short_uid(issue["uid"]),
             )
         console.print(t)
 
     total_issues = (
-        len(missing)
-        + len(orphaned_db)
-        + len(stale)
-        + len(orphaned_personal)
-        + len(orphaned_source)
-        + len(p2w_target_gone)
+        counts["missing"]
+        + counts["orphaned_db"]
+        + counts["stale"]
+        + counts["orphaned_personal"]
+        + counts["orphaned_source"]
+        + counts["p2w_target_gone"]
     )
-    summary = f"\n[bold]{ok_count}/{total_eligible}[/bold] work event(s) OK"
+    summary = f"\n[bold]{counts['ok']}/{total_eligible}[/bold] work event(s) OK"
     if p2w_total > 0:
-        summary += f"\n[bold]{p2w_ok_count}/{p2w_total}[/bold] personal event(s) synced to work OK"
+        summary += (
+            f"\n[bold]{counts['p2w_ok']}/{p2w_total}[/bold] personal event(s) synced to work OK"
+        )
     summary += f"\n[bold red]{total_issues}[/bold red] issue(s) found."
     console.print(summary)
-    return False
+    return result.ok

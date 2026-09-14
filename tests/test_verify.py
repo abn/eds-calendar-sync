@@ -87,10 +87,7 @@ class _FakeClient(FakeCalendarClient):
         return None
 
 
-def _run_verify(monkeypatch, db_path, work_ical_by_key, personal_ical_by_key) -> bool:
-    work_client = _FakeClient(work_ical_by_key)
-    personal_client = _FakeClient(personal_ical_by_key)
-
+def _patch_clients(monkeypatch, work_client, personal_client) -> None:
     monkeypatch.setattr(
         verify,
         "EDataServer",
@@ -105,7 +102,28 @@ def _run_verify(monkeypatch, db_path, work_ical_by_key, personal_ical_by_key) ->
     )
     monkeypatch.setattr(verify, "get_calendar_display_info", lambda uid: ("Cal", "acct", uid))
 
+
+def _run_verify(monkeypatch, db_path, work_ical_by_key, personal_ical_by_key) -> bool:
+    work_client = _FakeClient(work_ical_by_key)
+    personal_client = _FakeClient(personal_ical_by_key)
+    _patch_clients(monkeypatch, work_client, personal_client)
+
     return verify.run_verify(
+        WORK_CAL_ID,
+        PERSONAL_CAL_ID,
+        db_path,
+        Console(file=io.StringIO(), width=120),
+        date(2026, 9, 1),
+        date(2026, 9, 30),
+    )
+
+
+def _collect_verify_result(monkeypatch, db_path, work_ical_by_key, personal_ical_by_key):
+    work_client = _FakeClient(work_ical_by_key)
+    personal_client = _FakeClient(personal_ical_by_key)
+    _patch_clients(monkeypatch, work_client, personal_client)
+
+    return verify.collect_verify_result(
         WORK_CAL_ID,
         PERSONAL_CAL_ID,
         db_path,
@@ -168,3 +186,22 @@ def test_changed_master_is_reported_stale(monkeypatch, db_path, state_db):
     )
 
     assert result is False
+
+
+def test_collect_verify_result_is_clean(monkeypatch, db_path, state_db):
+    """collect_verify_result reports a clean scenario with structured counts."""
+    state_db.insert_bidirectional(
+        "REC1", "PM_MASTER", compute_hash(_MASTER), "tgt", "source", sanitizer_hash="x"
+    )
+    state_db.commit()
+
+    result = _collect_verify_result(
+        monkeypatch,
+        db_path,
+        {"m": _MASTER},
+        {"pm": _managed("PM_MASTER", "20260901T100000Z", "20260901T110000Z")},
+    )
+
+    assert result.ok is True
+    assert result.issues == []
+    assert result.counts["ok"] == 1

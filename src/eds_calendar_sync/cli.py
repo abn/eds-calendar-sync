@@ -145,6 +145,12 @@ def _fail(
     raise typer.Exit(int(exit_code))
 
 
+def _prop_value(vevent, kind) -> str | None:
+    """Return a property's raw value string, or None if absent."""
+    prop = vevent.get_first_property(kind)
+    return prop.get_value_as_string() if prop else None
+
+
 def _exit_code_from_exception(exc: BaseException) -> ExitCode:
     """Map a raised typer.Exit/SystemExit to an ExitCode (default ERROR).
 
@@ -1508,6 +1514,126 @@ def status() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Subcommand: doctor
+# ---------------------------------------------------------------------------
+
+
+@app.command()
+def doctor() -> None:
+    """Run environment/config preflight checks (read-only).
+
+    Exits 3 (ENVIRONMENT) if any check fails. Use `--output json` for a
+    machine-readable list of checks.
+    """
+    import gi
+
+    gi.require_version("EDataServer", "1.2")
+    from gi.repository import EDataServer
+
+    from eds_calendar_sync.preflight import CheckResult
+    from eds_calendar_sync.preflight import collect_preflight_checks
+
+    global_defaults, pairs = _load_app_config(_config_path())
+
+    checks: list[CheckResult] = []
+    registry = None
+    try:
+        registry = EDataServer.SourceRegistry.new_sync(None)
+        checks.append(CheckResult("EDS registry", True, "reachable"))
+    except Exception as e:
+        checks.append(
+            CheckResult("EDS registry", False, str(e), "Is evolution-data-server running?")
+        )
+
+    if registry is not None and pairs:
+        cfg = _build_config_for_pair(
+            pairs[0],
+            global_defaults,
+            to_personal=False,
+            to_work=False,
+            dry_run=True,
+            refresh=False,
+            clear=False,
+            yes=True,
+            keep_reminders=False,
+        )
+        checks.extend(collect_preflight_checks(cfg, registry))
+
+    ok = all(c.ok for c in checks)
+
+    if state.output == "json":
+        _emit_result(
+            "doctor",
+            {"ok": ok, "checks": [c.__dict__ for c in checks]},
+            ok=ok,
+            exit_code=ExitCode.OK if ok else ExitCode.ENVIRONMENT,
+        )
+    else:
+        table = Table(show_header=True, header_style="bold cyan", box=None, padding=(0, 2))
+        table.add_column("Check")
+        table.add_column("Status")
+        table.add_column("Detail", overflow="fold")
+        for c in checks:
+            status = Text("✓ ok", style="green") if c.ok else Text("✗ fail", style="bold red")
+            table.add_row(c.name, status, c.detail or c.hint)
+        console.print(Panel(table, title="[bold]EDS Calendar Sync — Doctor[/bold]"))
+
+    if not ok:
+        raise typer.Exit(int(ExitCode.ENVIRONMENT))
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: config
+# ---------------------------------------------------------------------------
+
+
+@app.command()
+def config() -> None:
+    """Show the effective configuration (paths and pairs) without connecting."""
+    cfg_path = _config_path()
+    db_path = _state_db_path()
+    _, pairs = _load_app_config(cfg_path)
+
+    pairs_data = [
+        {
+            "name": p.name,
+            "work_calendar_id": p.work_calendar_id,
+            "personal_calendar_id": p.personal_calendar_id,
+            "direction": p.sync_direction,
+            "start_date": p.start_date.isoformat() if p.start_date else None,
+            "keep_reminders": p.keep_reminders,
+            "private_work_sync": p.private_work_sync,
+            "work_account_email": p.work_account_email,
+        }
+        for p in pairs
+    ]
+    data = {
+        "config_path": str(cfg_path),
+        "config_exists": cfg_path.exists(),
+        "state_db_path": str(db_path),
+        "state_db_exists": db_path.exists(),
+        "pairs": pairs_data,
+    }
+
+    if state.output == "json":
+        _emit_result("config", data, ok=True, exit_code=ExitCode.OK)
+        return
+
+    lines = Text()
+    lines.append("  Config:   ", style="bold")
+    lines.append(f"{cfg_path} " + ("✓" if cfg_path.exists() else "(not found)") + "\n")
+    lines.append("  State DB: ", style="bold")
+    lines.append(f"{db_path} " + ("✓" if db_path.exists() else "(not found)") + "\n")
+    for p in pairs_data:
+        lines.append(f"\n  [pair:{p['name']}]\n", style="bold")
+        lines.append(f"    work_calendar_id     = {p['work_calendar_id']}\n")
+        lines.append(f"    personal_calendar_id = {p['personal_calendar_id']}\n")
+        lines.append(f"    direction            = {p['direction'] or 'both'}\n")
+        lines.append(f"    start_date           = {p['start_date'] or '(none)'}\n")
+    console.print(Panel(lines, title="[bold]Effective Configuration[/bold]"))
+
+
+# ---------------------------------------------------------------------------
 # Subcommand: calendars
 # ---------------------------------------------------------------------------
 
@@ -1576,21 +1702,31 @@ def inspect(
 
     from eds_calendar_sync.debug import dump_event
 
-    registry = EDataServer.SourceRegistry.new_sync(None)
-    source = registry.ref_source(calendar_uid)
-    if not source:
-        err_console.print(f"[bold red]Error:[/] Calendar [cyan]{calendar_uid}[/] not found.")
-        raise typer.Exit(1)
+    try:
+        registry = EDataServer.SourceRegistry.new_sync(None)
+        source = registry.ref_source(calendar_uid)
+        if not source:
+            _fail(
+                "inspect",
+                ExitCode.ENVIRONMENT,
+                "calendar_not_found",
+                f"Calendar not found: {calendar_uid}",
+            )
+        client = ECal.Client.connect_sync(source, ECal.ClientSourceType.EVENTS, 30, None)
+        _, objects = client.get_object_list_sync("#t", None)
+    except typer.Exit:
+        raise
+    except Exception as e:
+        _fail("inspect", ExitCode.ENVIRONMENT, "eds_error", str(e))
 
-    console.print(f"[bold]Calendar:[/] {source.get_display_name()} [dim]({calendar_uid})[/dim]")
-
-    client = ECal.Client.connect_sync(source, ECal.ClientSourceType.EVENTS, 30, None)
-    _, objects = client.get_object_list_sync("#t", None)
-    console.print(f"[bold]Events:[/] {len(objects)} total")
+    if state.output == "rich":
+        console.print(f"[bold]Calendar:[/] {source.get_display_name()} [dim]({calendar_uid})[/dim]")
+        console.print(f"[bold]Events:[/] {len(objects)} total")
 
     title_filter = title.lower() if title else None
     uid_filter = uid.lower() if uid else None
 
+    json_events: list[dict] = []
     count = 0
     for obj in objects:
         comp = ICalGLib.Component.new_from_string(obj) if isinstance(obj, str) else obj
@@ -1619,9 +1755,31 @@ def inspect(
             continue
 
         count += 1
-        dump_event(vevent, console, show_raw=not no_raw)
+        if state.output == "json":
+            json_events.append(
+                {
+                    "uid": vevent.get_uid(),
+                    "summary": _prop_value(vevent, ICalGLib.PropertyKind.SUMMARY_PROPERTY),
+                    "dtstart": _prop_value(vevent, ICalGLib.PropertyKind.DTSTART_PROPERTY),
+                    "dtend": _prop_value(vevent, ICalGLib.PropertyKind.DTEND_PROPERTY),
+                    "rrule": _prop_value(vevent, ICalGLib.PropertyKind.RRULE_PROPERTY),
+                    "recurrence_id": _prop_value(
+                        vevent, ICalGLib.PropertyKind.RECURRENCEID_PROPERTY
+                    ),
+                }
+            )
+        else:
+            dump_event(vevent, console, show_raw=not no_raw)
 
-    console.print(f"\n[bold]Matched {count} event(s)[/bold]")
+    if state.output == "json":
+        _emit_result(
+            "inspect",
+            {"calendar_uid": calendar_uid, "count": count, "events": json_events},
+            ok=True,
+            exit_code=ExitCode.OK,
+        )
+    else:
+        console.print(f"\n[bold]Matched {count} event(s)[/bold]")
 
 
 # ---------------------------------------------------------------------------
@@ -1640,6 +1798,10 @@ def verify(
         str | None,
         typer.Option("--from-date", help="Start date YYYY-MM-DD (default: today)"),
     ] = None,
+    pair: _PAIR_OPT = None,
+    all_pairs: Annotated[
+        bool, typer.Option("--all-pairs", help="Verify every configured pair")
+    ] = False,
 ) -> None:
     """Verify sync completeness: check that expected events appear in both calendars.
 
@@ -1647,27 +1809,39 @@ def verify(
     applies the same eligibility guards as sync, and reports any missing,
     stale, or orphaned events.
 
-    Exits with code 1 if any issues are found.
+    By default only the first configured pair is checked; use [bold]--pair NAME[/]
+    or [bold]--all-pairs[/] to select others. Exits non-zero if any issues are found.
     """
     from datetime import date
     from datetime import timedelta
 
-    from eds_calendar_sync.verify import run_verify
+    from eds_calendar_sync.verify import collect_verify_result
 
     global_defaults, pairs = _load_app_config(_config_path())
-    first_pair = pairs[0] if pairs else None
-    work_id = (
-        work_calendar
-        or (first_pair.work_calendar_id if first_pair else None)
-        or global_defaults.get("work_calendar_id")
-    )
-    personal_id = (
-        personal_calendar
-        or (first_pair.personal_calendar_id if first_pair else None)
-        or global_defaults.get("personal_calendar_id")
-    )
-    if not work_id or not personal_id:
-        _fail("verify", ExitCode.USAGE, "missing_ids", "Work and personal calendar IDs required.")
+
+    # Resolve which (name, work_id, personal_id) tuples to verify.
+    selected: list[tuple[str | None, str, str]] = []
+    if work_calendar or personal_calendar:
+        work_id = work_calendar or global_defaults.get("work_calendar_id")
+        personal_id = personal_calendar or global_defaults.get("personal_calendar_id")
+        if not work_id or not personal_id:
+            _fail("verify", ExitCode.USAGE, "missing_ids", "Work and personal IDs required.")
+        selected = [(None, work_id, personal_id)]
+    else:
+        relevant = pairs
+        if pair is not None:
+            relevant = [p for p in pairs if p.name == pair]
+            if not relevant:
+                _fail("verify", ExitCode.USAGE, "unknown_pair", f"No pair named {pair!r}")
+        elif not all_pairs and pairs:
+            relevant = pairs[:1]  # backwards compatible: first pair only
+        selected = [(p.name, p.work_calendar_id, p.personal_calendar_id) for p in relevant]
+        if not selected:
+            work_id = global_defaults.get("work_calendar_id")
+            personal_id = global_defaults.get("personal_calendar_id")
+            if not work_id or not personal_id:
+                _fail("verify", ExitCode.USAGE, "missing_ids", "Work and personal IDs required.")
+            selected = [(None, work_id, personal_id)]
 
     if from_date:
         try:
@@ -1681,26 +1855,51 @@ def verify(
     # In JSON mode the human report is a diagnostic (stderr) so stdout stays a
     # single JSON document.
     report_console = err_console if state.output == "json" else console
-    try:
-        ok = run_verify(
-            work_calendar_id=work_id,
-            personal_calendar_id=personal_id,
-            state_db_path=_state_db_path(global_defaults),
-            console=report_console,
-            window_start=window_start,
-            window_end=window_end,
-        )
-    except Exception as e:
-        _fail("verify", ExitCode.ENVIRONMENT, "verify_failed", str(e))
+    db_path = _state_db_path(global_defaults)
 
+    pair_results: list[dict] = []
+    exit_codes: list[ExitCode] = []
+    for name, work_id, personal_id in selected:
+        if state.output == "rich" and len(selected) > 1:
+            console.rule(f"[bold]Pair: {name or work_id}[/bold]")
+        try:
+            res = collect_verify_result(
+                work_calendar_id=work_id,
+                personal_calendar_id=personal_id,
+                state_db_path=db_path,
+                console=report_console,
+                window_start=window_start,
+                window_end=window_end,
+            )
+        except Exception as e:
+            pair_results.append({"pair": name, "ok": False, "error": str(e), "issues": []})
+            exit_codes.append(ExitCode.ENVIRONMENT)
+            continue
+        pair_results.append(
+            {
+                "pair": name,
+                "work_calendar_id": work_id,
+                "personal_calendar_id": personal_id,
+                "ok": res.ok,
+                "counts": res.counts,
+                "issues": res.issues,
+            }
+        )
+        exit_codes.append(ExitCode.OK if res.ok else ExitCode.ERROR)
+
+    overall = worst(exit_codes) if exit_codes else ExitCode.OK
     _emit_result(
         "verify",
-        {"window_start": window_start.isoformat(), "window_end": window_end.isoformat(), "ok": ok},
-        ok=ok,
-        exit_code=ExitCode.OK if ok else ExitCode.ERROR,
+        {
+            "window_start": window_start.isoformat(),
+            "window_end": window_end.isoformat(),
+            "pairs": pair_results,
+        },
+        ok=overall == ExitCode.OK,
+        exit_code=overall,
     )
-    if not ok:
-        raise typer.Exit(int(ExitCode.ERROR))
+    if overall != ExitCode.OK:
+        raise typer.Exit(int(overall))
 
 
 # ---------------------------------------------------------------------------
