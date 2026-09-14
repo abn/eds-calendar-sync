@@ -110,6 +110,9 @@ personal_calendar_id = 02e0b7e48f4e0dbfb2c91861a8e184a75617e193
 # Optional: hide work event details in personal calendar
 # (replaces title with "Work Commitment", strips description and location)
 # private_work_sync = false
+
+# Optional: only sync events with an occurrence on/after this date
+# start_date = 2026-01-01
 ```
 
 ## Usage
@@ -287,6 +290,7 @@ Options for sync / refresh:
   --dry-run, -n               Preview changes without applying them
   --yes, -y                   Skip confirmation prompt (required for automation)
   --keep-reminders            Preserve VALARM reminders (stripped by default)
+  --from-date YYYY-MM-DD      Only sync events with an occurrence on/after this date
 
 Options for clear:
   --work-calendar, -w UID     Work calendar EDS UID (overrides config)

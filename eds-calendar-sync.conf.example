@@ -28,6 +28,13 @@
 # personal calendar is visible to others.  (default: false)
 # private_work_sync = false
 
+# Only sync events with an occurrence on/after this date (YYYY-MM-DD).
+# Events entirely before the date are left out of both directions; a recurring
+# series is kept if any of its occurrences falls on/after the date.  Events
+# already mirrored before this option was set are preserved, not deleted.
+# CLI --from-date overrides this.  (default: no limit)
+# start_date = 2026-01-01
+
 # Override the state database path (default: ~/.local/share/eds-calendar-sync-state.db)
 # state_db_path = ~/.local/share/eds-calendar-sync-state.db
 
@@ -60,6 +67,7 @@
 #   work_account_email    (optional — overrides global)
 #   keep_reminders        (optional — overrides global)
 #   private_work_sync     (optional — overrides global)
+#   start_date            (optional — overrides global)
 # ---------------------------------------------------------------------------
 
 # [pair:work]

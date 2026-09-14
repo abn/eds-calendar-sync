@@ -22,6 +22,7 @@ from eds_calendar_sync.sync.utils import build_orphan_index
 from eds_calendar_sync.sync.utils import compute_hash
 from eds_calendar_sync.sync.utils import compute_sanitizer_hash
 from eds_calendar_sync.sync.utils import compute_source_fingerprint
+from eds_calendar_sync.sync.utils import has_occurrence_on_or_after
 from eds_calendar_sync.sync.utils import has_valid_occurrences
 from eds_calendar_sync.sync.utils import is_declined_by_user
 from eds_calendar_sync.sync.utils import is_event_cancelled
@@ -634,6 +635,10 @@ def run_two_way(
             if config.work_account_email and is_declined_by_user(_comp, config.work_account_email):
                 logger.debug("Skipping declined exception VEVENT uid=%s", _comp.get_uid())
                 continue
+            if config.start_date is not None and not has_occurrence_on_or_after(
+                _comp, config.start_date
+            ):
+                continue
             _uid = _comp.get_uid()
             if not _uid:
                 continue
@@ -729,6 +734,13 @@ def run_two_way(
                 if not has_valid_occurrences(work_comp):
                     logger.debug(f"Skipping empty recurring work event: {_summary} ({work_uid})")
                     continue
+                # Skip events whose last occurrence is before the configured
+                # start date (they should not be mirrored into the target).
+                if config.start_date is not None and not has_occurrence_on_or_after(
+                    work_comp, config.start_date
+                ):
+                    logger.debug(f"Skipping work event before start date: {_summary} ({work_uid})")
+                    continue
                 _process_new_work_event(
                     config,
                     stats,
@@ -749,6 +761,12 @@ def run_two_way(
                 # circular duplicates.
                 if EventSanitizer.is_managed_event(personal_comp):
                     logger.debug(f"Skipping managed personal event: {personal_uid}")
+                    continue
+                # Skip events whose last occurrence is before the start date.
+                if config.start_date is not None and not has_occurrence_on_or_after(
+                    personal_comp, config.start_date
+                ):
+                    logger.debug(f"Skipping personal event before start date: {personal_uid}")
                     continue
                 _process_new_personal_event(
                     config,

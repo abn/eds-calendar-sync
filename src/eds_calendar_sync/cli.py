@@ -6,6 +6,7 @@ import logging
 from configparser import ConfigParser
 from dataclasses import dataclass
 from dataclasses import field
+from datetime import date
 from pathlib import Path
 from typing import Annotated
 
@@ -101,6 +102,40 @@ def _load_config_file(config_path: Path) -> dict[str, str]:
     return dict(parser["calendar-sync"])
 
 
+def _parse_start_date(value) -> date | None:
+    """Parse a YYYY-MM-DD string (or pass a date through) into a date.
+
+    Exits with a friendly error when the value is not a valid ISO date.
+    """
+    if value is None:
+        return None
+    if isinstance(value, date):
+        return value
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        console.print(f"[bold red]Error:[/] invalid start date {text!r} (expected YYYY-MM-DD)")
+        raise typer.Exit(1) from None
+
+
+def _resolve_start_date(
+    cli_value: str | None,
+    pair_value: date | None,
+    global_value: str | None,
+) -> date | None:
+    """Resolve the sync start-date filter: CLI > pair-level > global > None."""
+    if cli_value:
+        parsed = _parse_start_date(cli_value)
+        if parsed is not None:
+            return parsed
+    if pair_value is not None:
+        return pair_value
+    return _parse_start_date(global_value)
+
+
 def _load_app_config(
     config_path: Path,
 ) -> tuple[dict[str, str], list[CalendarPairConfig]]:
@@ -147,6 +182,9 @@ def _load_app_config(
         if raw_private is not None:
             private = raw_private.lower() in ("1", "yes", "true", "on")
 
+        raw_start = sec.get("start_date")
+        pair_start = _parse_start_date(raw_start) if raw_start else None
+
         pairs.append(
             CalendarPairConfig(
                 name=pair_name,
@@ -156,6 +194,7 @@ def _load_app_config(
                 work_account_email=raw_email,
                 keep_reminders=keep,
                 private_work_sync=private,
+                start_date=pair_start,
             )
         )
 
@@ -168,6 +207,8 @@ def _load_app_config(
             keep = raw_keep.lower() in ("1", "yes", "true", "on") if raw_keep else None
             raw_private = global_defaults.get("private_work_sync")
             private = raw_private.lower() in ("1", "yes", "true", "on") if raw_private else None
+            raw_start = global_defaults.get("start_date")
+            pair_start = _parse_start_date(raw_start) if raw_start else None
             pairs.append(
                 CalendarPairConfig(
                     name="default",
@@ -177,6 +218,7 @@ def _load_app_config(
                     work_account_email=global_defaults.get("work_account_email") or None,
                     keep_reminders=keep,
                     private_work_sync=private,
+                    start_date=pair_start,
                 )
             )
 
@@ -194,6 +236,7 @@ def _build_config_for_pair(
     clear: bool,
     yes: bool,
     keep_reminders: bool,
+    from_date: str | None = None,
 ) -> SyncConfig:
     """Build a SyncConfig with resolution: CLI > pair-level > global > built-in."""
     # Direction: CLI flags take precedence over pair/global config
@@ -227,6 +270,9 @@ def _build_config_for_pair(
         global_defaults.get("work_account_email") or None
     )
 
+    # start_date: CLI --from-date → pair → global → None
+    start_date = _resolve_start_date(from_date, pair.start_date, global_defaults.get("start_date"))
+
     # state_db_path: global config → CLI --state-db → built-in default
     raw_db = global_defaults.get("state_db_path")
     db_path = Path(raw_db).expanduser() if raw_db else state.state_db
@@ -244,6 +290,7 @@ def _build_config_for_pair(
         keep_reminders=keep_reminders,
         private_work_sync=private_work_sync,
         work_account_email=work_account_email,
+        start_date=start_date,
     )
 
 
@@ -257,6 +304,7 @@ def _build_config(
     clear: bool,
     yes: bool,
     keep_reminders: bool = False,
+    from_date: str | None = None,
 ) -> SyncConfig:
     """Build SyncConfig for an ad-hoc single pair (CLI flags or config fallback)."""
     if to_personal and to_work:
@@ -293,6 +341,7 @@ def _build_config(
         clear=clear,
         yes=yes,
         keep_reminders=keep_reminders,
+        from_date=from_date,
     )
 
 
@@ -350,6 +399,9 @@ def _run_sync(cfg: SyncConfig) -> None:
     if cfg.keep_reminders:
         info.append("\n  Reminders: ")
         info.append("preserved", style="yellow")
+    if cfg.start_date is not None:
+        info.append("\n  From date: ")
+        info.append(cfg.start_date.isoformat(), style="cyan")
     if cfg.dry_run:
         info.append("\n  Mode:      ")
         info.append("DRY RUN", style="bold magenta")
@@ -442,6 +494,13 @@ _PAIR_OPT = Annotated[
     str | None,
     typer.Option("--pair", help="Run only the named pair from config (e.g. --pair work)"),
 ]
+_FROM_DATE = Annotated[
+    str | None,
+    typer.Option(
+        "--from-date",
+        help="Only sync events with an occurrence on/after YYYY-MM-DD (default: no limit)",
+    ),
+]
 
 
 def _run_multi_pair(
@@ -456,6 +515,7 @@ def _run_multi_pair(
     clear: bool,
     yes: bool,
     keep_reminders: bool,
+    from_date: str | None = None,
 ) -> None:
     """Run sync/refresh/clear across one or more named pairs from the config."""
     if pair_name is not None:
@@ -480,6 +540,7 @@ def _run_multi_pair(
             clear=clear,
             yes=yes,
             keep_reminders=keep_reminders,
+            from_date=from_date,
         )
         _run_sync(cfg)
         return
@@ -527,6 +588,7 @@ def _run_multi_pair(
             clear=clear,
             yes=True,  # already confirmed above
             keep_reminders=keep_reminders,
+            from_date=from_date,
         )
         try:
             _run_sync(cfg)
@@ -549,6 +611,7 @@ def sync(
     yes: _YES = False,
     keep_reminders: _KEEP_REMINDERS = False,
     pair: _PAIR_OPT = None,
+    from_date: _FROM_DATE = None,
 ) -> None:
     """Synchronise calendars (bidirectional by default).
 
@@ -568,6 +631,7 @@ def sync(
                 clear=False,
                 yes=yes,
                 keep_reminders=keep_reminders,
+                from_date=from_date,
             )
         )
         return
@@ -586,6 +650,7 @@ def sync(
             clear=False,
             yes=yes,
             keep_reminders=keep_reminders,
+            from_date=from_date,
         )
         return
 
@@ -607,6 +672,7 @@ def sync(
             clear=False,
             yes=yes,
             keep_reminders=keep_reminders,
+            from_date=from_date,
         )
     )
 
@@ -621,6 +687,7 @@ def refresh(
     yes: _YES = False,
     keep_reminders: _KEEP_REMINDERS = False,
     pair: _PAIR_OPT = None,
+    from_date: _FROM_DATE = None,
 ) -> None:
     """Remove synced events then re-sync from scratch."""
     if work_calendar is not None or personal_calendar is not None:
@@ -635,6 +702,7 @@ def refresh(
                 clear=False,
                 yes=yes,
                 keep_reminders=keep_reminders,
+                from_date=from_date,
             )
         )
         return
@@ -652,6 +720,7 @@ def refresh(
             clear=False,
             yes=yes,
             keep_reminders=keep_reminders,
+            from_date=from_date,
         )
         return
 
@@ -666,6 +735,7 @@ def refresh(
             clear=False,
             yes=yes,
             keep_reminders=keep_reminders,
+            from_date=from_date,
         )
     )
 

@@ -23,7 +23,11 @@ pair), manipulates the fake clients so that one or both events appear deleted,
 then runs run_two_way() and asserts the expected outcome.
 """
 
+from dataclasses import replace
+from datetime import date
+
 from eds_calendar_sync.models import SyncStats
+from eds_calendar_sync.sync.to_personal import run_one_way_to_personal
 from eds_calendar_sync.sync.two_way import run_two_way
 from tests.conftest import make_cancelled_vevent
 from tests.conftest import make_managed_vevent
@@ -265,3 +269,74 @@ class TestSyncPairDeletions:
         )
         assert stats.deleted == 1
         assert stats.errors == 0
+
+
+# ---------------------------------------------------------------------------
+# TestSyncStartDateFilter
+# ---------------------------------------------------------------------------
+
+
+class TestSyncStartDateFilter:
+    """SyncConfig.start_date limits which events are mirrored, per direction."""
+
+    def test_work_event_before_start_not_synced(self, state_db, sync_config, sync_logger):
+        """A work event entirely before the cutoff must not be mirrored."""
+        work_client = FakeCalendarClient({"W_OLD": make_vevent("W_OLD")})  # DTSTART 20260301
+        personal_client = FakeCalendarClient({})
+        cfg = replace(sync_config, start_date=date(2026, 6, 1))
+
+        _run(cfg, sync_logger, work_client, personal_client, state_db)
+
+        assert personal_client.creates == []
+
+    def test_work_event_on_or_after_start_synced(self, state_db, sync_config, sync_logger):
+        """A work event on/after the cutoff is mirrored normally."""
+        work_client = FakeCalendarClient({"W_NEW": make_vevent("W_NEW")})
+        personal_client = FakeCalendarClient({})
+        cfg = replace(sync_config, start_date=date(2026, 1, 1))
+
+        _run(cfg, sync_logger, work_client, personal_client, state_db)
+
+        assert len(personal_client.creates) == 1
+
+    def test_personal_event_before_start_not_synced(self, state_db, sync_config, sync_logger):
+        """A personal event entirely before the cutoff must not be mirrored."""
+        work_client = FakeCalendarClient({})
+        personal_client = FakeCalendarClient({"P_OLD": make_vevent("P_OLD")})
+        cfg = replace(sync_config, start_date=date(2026, 6, 1))
+
+        _run(cfg, sync_logger, work_client, personal_client, state_db)
+
+        assert work_client.creates == []
+
+    def test_personal_event_on_or_after_start_synced(self, state_db, sync_config, sync_logger):
+        """A personal event on/after the cutoff is mirrored as a busy block."""
+        work_client = FakeCalendarClient({})
+        personal_client = FakeCalendarClient({"P_NEW": make_vevent("P_NEW")})
+        cfg = replace(sync_config, start_date=date(2026, 1, 1))
+
+        _run(cfg, sync_logger, work_client, personal_client, state_db)
+
+        assert len(work_client.creates) == 1
+
+    def test_one_way_preserves_existing_mirror_before_start(
+        self, state_db, sync_config, sync_logger
+    ):
+        """A previously-synced pair whose source is now before the cutoff is left intact.
+
+        Filtering must not be mistaken for a deletion by the deletion pass.
+        """
+        work_uid, personal_uid = "W_KEEP", "P_KEEP"
+        state_db.insert_bidirectional(work_uid, personal_uid, "h_src", "h_tgt", "source")
+        state_db.commit()
+
+        work_client = FakeCalendarClient({work_uid: make_vevent(work_uid)})
+        personal_client = FakeCalendarClient({personal_uid: make_vevent(personal_uid)})
+        cfg = replace(sync_config, start_date=date(2026, 6, 1))
+
+        stats = SyncStats()
+        run_one_way_to_personal(cfg, stats, sync_logger, work_client, personal_client, state_db)
+
+        assert personal_uid not in personal_client.removes
+        assert state_db.get_by_source_uid(work_uid) is not None
+        assert stats.deleted == 0

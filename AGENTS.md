@@ -82,6 +82,15 @@ ignored. The personal calendar is treated as a pure write target.
 Personal events are synced into the work calendar using `busy` sanitization. Work events are
 ignored. The work calendar is treated as a pure write target.
 
+### 3.4 Start-Date Limit (`--from-date` / `start_date`)
+
+All modes accept an optional start-date cutoff. Events whose occurrences are **entirely before**
+the cutoff are not mirrored, in either direction. A recurring series is kept when any
+non-excluded occurrence falls on/after the cutoff. The filter is non-destructive: an already
+tracked pair whose source now falls before the cutoff is left in place rather than deleted.
+Implemented by `has_occurrence_on_or_after()` in `sync/utils.py` and applied before event
+creation in all three engines (`two_way.py`, `to_personal.py`, `to_work.py`).
+
 
 ## 4. Sanitization
 
@@ -372,6 +381,7 @@ eds-calendar-sync [--config PATH] [--state-db PATH] [--verbose] COMMAND [OPTIONS
 | `--dry-run` | `-n` | flag | off | Preview changes without writing |
 | `--yes` | `-y` | flag | off | Skip confirmation prompt |
 | `--keep-reminders` | | flag | off | Preserve VALARM reminders (stripped by default) |
+| `--from-date YYYY-MM-DD` | | str | — | Only sync events with an occurrence on/after this date |
 
 `--to-personal` and `--to-work` are mutually exclusive. Calling `sync` with none of
 `--work-calendar`, `--personal-calendar`, `--to-personal`, `--to-work` launches the
@@ -424,6 +434,7 @@ interactive wizard (see §6.6).
 [calendar-sync]
 work_calendar_id = <EDS_SOURCE_UID>
 personal_calendar_id = <EDS_SOURCE_UID>
+# start_date = YYYY-MM-DD   ; optional: only sync events with an occurrence on/after this date
 ```
 
 CLI flags override config file values. The config file is silently skipped if it does not exist.

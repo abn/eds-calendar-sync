@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import re
+from datetime import date
 from typing import TYPE_CHECKING
 
 import gi
@@ -276,6 +277,86 @@ def has_valid_occurrences(comp: ICalGLib.Component) -> bool:
 
     _logger.debug("has_valid_occurrences: uid=%s is an empty series", uid_for_log)
     return False  # Every expanded occurrence is in EXDATE
+
+
+def has_occurrence_on_or_after(comp: ICalGLib.Component, start_date: date) -> bool:
+    """Return True if the event has at least one non-excluded occurrence on/after start_date.
+
+    Non-recurring events qualify when their DTSTART date is on/after start_date.
+    Recurring events qualify when any RRULE occurrence not excluded by EXDATE and
+    not past UNTIL falls on/after start_date — so a series that began before the
+    cutoff but continues past it is still included.
+
+    Returns True on any API error (safe fallback — errs toward including events
+    rather than silently dropping them).
+    """
+    start_key = start_date.strftime("%Y%m%d")
+
+    try:
+        check = comp
+        if comp.isa() == ICalGLib.ComponentKind.VCALENDAR_COMPONENT:
+            check = comp.get_first_component(ICalGLib.ComponentKind.VEVENT_COMPONENT)
+            if not check:
+                return True
+
+        dtstart = check.get_dtstart()
+        dtstart_key = f"{dtstart.get_year():04d}{dtstart.get_month():02d}{dtstart.get_day():02d}"
+
+        rrule_prop = check.get_first_property(ICalGLib.PropertyKind.RRULE_PROPERTY)
+        if not rrule_prop:
+            return dtstart_key >= start_key
+
+        # Recurring — collect excluded dates (accessor, then string fallback).
+        exdates: set[str] = set()
+        prop = check.get_first_property(ICalGLib.PropertyKind.EXDATE_PROPERTY)
+        while prop:
+            try:
+                t = prop.get_exdate()
+                if t and not t.is_null_time():
+                    exdates.add(f"{t.get_year():04d}{t.get_month():02d}{t.get_day():02d}")
+            except Exception:
+                pass
+            prop = check.get_next_property(ICalGLib.PropertyKind.EXDATE_PROPERTY)
+
+        if not exdates:
+            try:
+                for m in _EXDATE_DATE_RE.finditer(comp.as_ical_string() or ""):
+                    exdates.add(m.group(1))
+            except Exception:
+                pass
+
+        # Floating (timezone-free) dtstart avoids TZID resolution failures.
+        try:
+            dtstart_for_iter = ICalGLib.Time.new_from_string(
+                f"{dtstart.get_year():04d}{dtstart.get_month():02d}{dtstart.get_day():02d}"
+                f"T{dtstart.get_hour():02d}{dtstart.get_minute():02d}{dtstart.get_second():02d}"
+            )
+        except Exception:
+            dtstart_for_iter = dtstart
+
+        until_str = None
+        try:
+            m = _RRULE_UNTIL_RE.search(comp.as_ical_string() or "")
+            if m:
+                until_str = m.group(1)
+        except Exception:
+            pass
+
+        rule = rrule_prop.get_rrule()
+        it = ICalGLib.RecurIterator.new(rule, dtstart_for_iter)
+        for _ in range(1000):
+            occ = it.next()
+            if occ is None or occ.is_null_time():
+                break
+            occ_key = f"{occ.get_year():04d}{occ.get_month():02d}{occ.get_day():02d}"
+            if until_str and occ_key > until_str:
+                break  # Past UNTIL — no further occurrences can qualify
+            if occ_key >= start_key and occ_key not in exdates:
+                return True
+    except Exception:
+        return True  # Safe fallback: include the event
+
+    return False
 
 
 def is_event_cancelled(comp: ICalGLib.Component) -> bool:

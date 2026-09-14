@@ -6,6 +6,8 @@ exercised (null_time from VALUE=DATE EXDATEs, RecurIterator UNTIL capping,
 child-component as_ical_string() fragility, etc.).
 """
 
+from datetime import date
+
 import gi
 
 gi.require_version("GLib", "2.0")
@@ -14,6 +16,7 @@ from gi.repository import GLib
 from gi.repository import ICalGLib
 
 from eds_calendar_sync.sync.utils import compute_hash
+from eds_calendar_sync.sync.utils import has_occurrence_on_or_after
 from eds_calendar_sync.sync.utils import has_valid_occurrences
 from eds_calendar_sync.sync.utils import is_declined_by_user
 from eds_calendar_sync.sync.utils import is_event_cancelled
@@ -189,6 +192,77 @@ class TestHasValidOccurrences:
         )
         comp = _parse(_wrap_vcalendar(vevent))
         assert has_valid_occurrences(comp) is False
+
+
+# ---------------------------------------------------------------------------
+# TestHasOccurrenceOnOrAfter
+# ---------------------------------------------------------------------------
+
+
+class TestHasOccurrenceOnOrAfter:
+    """has_occurrence_on_or_after() gates events by a start-date cutoff."""
+
+    def test_non_recurring_before_start_excluded(self):
+        # DTSTART 20260301, cutoff 20260601 → excluded
+        comp = _parse(_simple_vevent("NR_BEFORE"))
+        assert has_occurrence_on_or_after(comp, date(2026, 6, 1)) is False
+
+    def test_non_recurring_on_start_included(self):
+        # DTSTART 20260301, cutoff 20260301 → included (boundary)
+        comp = _parse(_simple_vevent("NR_ON"))
+        assert has_occurrence_on_or_after(comp, date(2026, 3, 1)) is True
+
+    def test_non_recurring_after_start_included(self):
+        comp = _parse(_simple_vevent("NR_AFTER"))
+        assert has_occurrence_on_or_after(comp, date(2026, 1, 1)) is True
+
+    def test_recurring_series_entirely_before_start_excluded(self):
+        # DAILY COUNT=3 from 20260301 → 0301..0303, cutoff 20260601 → excluded
+        comp = _parse(_make_rrule_vevent("REC_BEFORE", rrule="FREQ=DAILY;COUNT=3"))
+        assert has_occurrence_on_or_after(comp, date(2026, 6, 1)) is False
+
+    def test_recurring_series_spanning_start_included(self):
+        # DAILY COUNT=400 from 20260301 reaches well past 20260601 → included
+        comp = _parse(_make_rrule_vevent("REC_SPAN", rrule="FREQ=DAILY;COUNT=400"))
+        assert has_occurrence_on_or_after(comp, date(2026, 6, 1)) is True
+
+    def test_recurring_series_ended_before_start_excluded(self):
+        # UNTIL 20260303, cutoff 20260601 → excluded (no occurrence reaches cutoff)
+        comp = _parse(
+            _make_rrule_vevent(
+                "REC_UNTIL",
+                rrule="FREQ=DAILY;UNTIL=20260303T000000Z",
+            )
+        )
+        assert has_occurrence_on_or_after(comp, date(2026, 6, 1)) is False
+
+    def test_recurring_all_post_start_occurrences_excluded(self):
+        # COUNT=3 starting on the cutoff; every occurrence is EXDATE-excluded → False
+        comp = _parse(
+            _make_rrule_vevent(
+                "REC_EXD",
+                dtstart="20260601T100000Z",
+                dtend="20260601T110000Z",
+                rrule="FREQ=DAILY;COUNT=3",
+                exdates=("20260601", "20260602", "20260603"),
+            )
+        )
+        assert has_occurrence_on_or_after(comp, date(2026, 6, 1)) is False
+
+    def test_recurring_early_exdates_do_not_hide_later_occurrence(self):
+        # Exclude the pre-cutoff occurrences; a later one remains → True
+        comp = _parse(
+            _make_rrule_vevent(
+                "REC_MIX",
+                rrule="FREQ=DAILY;COUNT=400",
+                exdates=("20260301", "20260302", "20260303"),
+            )
+        )
+        assert has_occurrence_on_or_after(comp, date(2026, 6, 1)) is True
+
+    def test_vcalendar_wrapped_before_start_excluded(self):
+        comp = _parse(_wrap_vcalendar(_simple_vevent("VCA_BEFORE")))
+        assert has_occurrence_on_or_after(comp, date(2026, 6, 1)) is False
 
 
 # ---------------------------------------------------------------------------

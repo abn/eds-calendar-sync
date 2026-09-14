@@ -22,6 +22,7 @@ from eds_calendar_sync.sync.utils import build_orphan_index
 from eds_calendar_sync.sync.utils import compute_hash
 from eds_calendar_sync.sync.utils import compute_sanitizer_hash
 from eds_calendar_sync.sync.utils import compute_source_fingerprint
+from eds_calendar_sync.sync.utils import has_occurrence_on_or_after
 from eds_calendar_sync.sync.utils import has_valid_occurrences
 from eds_calendar_sync.sync.utils import is_declined_by_user
 from eds_calendar_sync.sync.utils import is_event_cancelled
@@ -475,6 +476,15 @@ def run_one_way_to_personal(
                 continue
 
             work_uids_seen.add(work_uid)
+
+            # Skip events before the configured start date.  They are still
+            # marked as "seen" so any pre-existing mirror is preserved rather
+            # than deleted by the deletion pass.
+            if config.start_date is not None and not has_occurrence_on_or_after(
+                comp, config.start_date
+            ):
+                logger.debug(f"Skipping event before start date: {_summary} ({base_uid})")
+                continue
 
             ical_str = comp.as_ical_string()
             obj_hash = compute_hash(ical_str)
