@@ -502,7 +502,7 @@ The source calendar is always authoritative; manual edits to the target are over
 The target calendar (especially M365) may transform the event during create/modify (adding server-specific properties, rewriting fields). To get the correct `target_hash`, always fetch the event back from EDS immediately after a successful create/modify:
 
 ```python
-actual_uid = client.create_event(sanitized)   # may rewrite UID
+actual_uid = client.create_event(sanitized)  # may rewrite UID
 created = client.get_event(actual_uid)
 target_hash = compute_hash(created.as_ical_string())
 ```
