@@ -24,10 +24,10 @@ from eds_calendar_sync.eds_client import get_calendar_display_info
 from eds_calendar_sync.sanitizer import EventSanitizer
 from eds_calendar_sync.sync.utils import compute_hash
 from eds_calendar_sync.sync.utils import has_valid_occurrences
+from eds_calendar_sync.sync.utils import is_declined_by_user
 from eds_calendar_sync.sync.utils import is_event_cancelled
 from eds_calendar_sync.sync.utils import is_free_time
 from eds_calendar_sync.sync.utils import parse_component
-from eds_calendar_sync.sync.utils import strip_exdates_for_dates
 
 _logger = logging.getLogger(__name__)
 
@@ -201,6 +201,10 @@ def run_verify(
     work_client.connect()
     personal_client.connect()
 
+    # Auto-detect the work account email so declined exception VEVENTs can be
+    # skipped, matching the eligibility logic used by the sync engine.
+    work_account_email = work_client.get_account_email()
+
     work_name, work_account, _ = get_calendar_display_info(work_calendar_id)
     personal_name, personal_account, _ = get_calendar_display_info(personal_calendar_id)
     work_display = work_name + (f" ({work_account})" if work_account else "")
@@ -219,22 +223,23 @@ def run_verify(
     personal_events_list = personal_client.get_all_events()
 
     # ------------------------------------------------------------------
-    # Step 2 — Build work event map (mirrors two_way.py lines 477–533)
+    # Step 2 — Build work event map (mirrors two_way.py Phase 2/2b)
     # ------------------------------------------------------------------
     work_events: dict[str, ICalGLib.Component] = {}
     for obj in work_events_list:
         comp = parse_component(obj)
-        # Keep only master VEVENTs (no RECURRENCE-ID).
+        # Master VEVENTs (no RECURRENCE-ID) are keyed by plain UID.
         if comp.get_first_property(ICalGLib.PropertyKind.RECURRENCEID_PROPERTY):
             continue
         uid = comp.get_uid()
         if uid:
             work_events[uid] = comp
 
-    # Build map from work UID → set of YYYYMMDD dates that have a valid
-    # (non-managed, non-cancelled, non-free) exception VEVENT.
-    # Also detect rescheduled exceptions and add them with compound keys.
-    work_valid_exception_dates: dict[str, set[str]] = {}
+    # Every valid exception VEVENT is synced as a standalone personal event
+    # keyed by a compound UID "uid::RID::rid_str" — matching two_way.py.  This
+    # includes non-rescheduled exceptions: the master EXDATE suppresses the
+    # RRULE occurrence and the standalone event provides visibility.  The
+    # master VEVENT's EXDATEs are never stripped when hashing (see Step 6).
     for _obj in work_events_list:
         _comp = parse_component(_obj)
         _rid_prop = _comp.get_first_property(ICalGLib.PropertyKind.RECURRENCEID_PROPERTY)
@@ -246,34 +251,21 @@ def run_verify(
             continue
         if is_free_time(_comp):
             continue
+        if work_account_email and is_declined_by_user(_comp, work_account_email):
+            continue
         _uid = _comp.get_uid()
         if not _uid:
             continue
         try:
-            _rid_t = _rid_prop.get_recurrenceid()
-            _rid_date = f"{_rid_t.get_year():04d}{_rid_t.get_month():02d}{_rid_t.get_day():02d}"
-            _dts_prop = _comp.get_first_property(ICalGLib.PropertyKind.DTSTART_PROPERTY)
-            _is_rescheduled = False
-            if _dts_prop:
-                _dts = _dts_prop.get_dtstart()
-                _dts_date = f"{_dts.get_year():04d}{_dts.get_month():02d}{_dts.get_day():02d}"
-                _is_rescheduled = _dts_date != _rid_date
-            if _is_rescheduled:
-                # Rescheduled: treat as a standalone event keyed by compound UID.
-                _rid_str = _rid_t.as_ical_string()
-                _compound_uid = f"{_uid}::RID::{_rid_str}"
-                work_events[_compound_uid] = _comp
-            else:
-                # Non-rescheduled: record the date so we can strip the phantom EXDATE.
-                work_valid_exception_dates.setdefault(_uid, set()).add(_rid_date)
+            _rid_str = _rid_prop.get_recurrenceid().as_ical_string()
+            work_events[f"{_uid}::RID::{_rid_str}"] = _comp
         except Exception:
             pass
 
     _logger.debug(
-        "Verify: %d work events total (%d rescheduled exceptions), %d UIDs with phantom EXDATEs",
+        "Verify: %d work events total (%d exception VEVENTs)",
         len(work_events),
         sum(1 for k in work_events if "::RID::" in k),
-        len(work_valid_exception_dates),
     )
 
     # ------------------------------------------------------------------
@@ -361,13 +353,14 @@ def run_verify(
             orphaned_db.append((uid, comp, personal_uid))
             continue
 
-        # Hash check: compare current work event hash with stored source_hash.
+        # Hash check: compare the current work event hash with the stored
+        # source_hash.  The master is hashed verbatim — sync no longer strips
+        # EXDATEs (two_way.py stores compute_hash(work_ical) as-is), so
+        # stripping here would report false STALE for any series with
+        # exception VEVENTs.
         try:
-            base_uid = uid.split("::RID::")[0] if "::RID::" in uid else uid
-            dates_to_strip = work_valid_exception_dates.get(base_uid, set())
             current_ical = comp.as_ical_string()
-            stripped_ical = strip_exdates_for_dates(current_ical, dates_to_strip)
-            current_hash = compute_hash(stripped_ical)
+            current_hash = compute_hash(current_ical)
             if current_hash != row["source_hash"]:
                 stale.append((uid, comp, personal_uid))
                 continue
