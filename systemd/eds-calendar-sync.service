@@ -30,7 +30,9 @@ RestartSec=5m
 # Security hardening
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=%h/.local/share %h/.cache/evolution
+# %t (the runtime dir) is needed so dconf can create its per-session database;
+# without it, ProtectSystem=strict logs "dconf will not work properly".
+ReadWritePaths=%h/.local/share %h/.cache/evolution %t
 PrivateTmp=yes
 NoNewPrivileges=yes
 
