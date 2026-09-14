@@ -21,6 +21,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from eds_calendar_sync import skills as skilllib
 from eds_calendar_sync.automation import ChangeBudgetExceeded
 from eds_calendar_sync.automation import NonInteractiveError
 from eds_calendar_sync.automation import confirm as _agent_confirm
@@ -2062,6 +2063,111 @@ def verify(
     )
     if overall != ExitCode.OK:
         raise typer.Exit(int(overall))
+
+
+# ---------------------------------------------------------------------------
+# Subcommand group: skills
+# ---------------------------------------------------------------------------
+
+skills_app = typer.Typer(
+    no_args_is_help=True,
+    rich_markup_mode="rich",
+    help="Install the bundled agent skill to a skills directory.",
+)
+app.add_typer(skills_app, name="skills")
+
+_SKILL_DIR = Annotated[
+    Path | None,
+    typer.Option("--dir", help="Skills root directory (default: ~/.agents/skills)"),
+]
+_SKILL_FORCE = Annotated[
+    bool,
+    typer.Option("--force", help="Overwrite/remove even if the existing file differs"),
+]
+
+
+def _skills_guard(func, *args, **kwargs):
+    """Call a skills operation, mapping SkillError to USAGE and OSError to ENVIRONMENT."""
+    try:
+        return func(*args, **kwargs)
+    except skilllib.SkillError as e:
+        _fail("skills", ExitCode.USAGE, e.code, e.message)
+    except OSError as e:
+        _fail("skills", ExitCode.ENVIRONMENT, "write_failed", str(e))
+
+
+@skills_app.command("list")
+def skills_list() -> None:
+    """List the bundled skills."""
+    items = skilllib.list_skills()
+    data = [{"name": s.name, "version": s.version, "description": s.description} for s in items]
+    _emit_result("skills", {"skills": data}, ok=True, exit_code=ExitCode.OK)
+    if state.output == "rich":
+        table = Table(show_header=True, header_style="bold cyan", box=None, padding=(0, 2))
+        table.add_column("Name")
+        table.add_column("Version")
+        table.add_column("Description", overflow="fold")
+        for s in items:
+            table.add_row(s.name, s.version, s.description)
+        console.print(Panel(table, title="[bold]Bundled Skills[/bold]"))
+
+
+@skills_app.command("print")
+def skills_print(
+    name: Annotated[str, typer.Argument(help="Skill name")] = skilllib.SKILL_NAME,
+) -> None:
+    """Print a bundled skill's SKILL.md to stdout (no filesystem writes)."""
+    content = _skills_guard(skilllib.skill_content, name)
+    if state.output == "json":
+        _emit_result(
+            "skills",
+            {"name": name, "version": skilllib.__version__, "content": content},
+            ok=True,
+            exit_code=ExitCode.OK,
+        )
+    else:
+        typer.echo(content, nl=False)
+
+
+@skills_app.command("install")
+def skills_install(
+    name: Annotated[str, typer.Argument(help="Skill name")] = skilllib.SKILL_NAME,
+    dir: _SKILL_DIR = None,
+    force: _SKILL_FORCE = False,
+    dry_run: _DRY_RUN = False,
+) -> None:
+    """Install the skill to a skills directory (default ~/.agents/skills)."""
+    root = _skills_guard(skilllib.skills_root, dir)
+    dest = root / name / "SKILL.md"
+
+    if dry_run:
+        data = {"name": name, "path": str(dest), "written": False, "dry_run": True}
+        _emit_result("skills", data, ok=True, exit_code=ExitCode.OK)
+        if state.output == "rich":
+            console.print(f"[bold]Would install[/] {name} → {dest}")
+        return
+
+    dest, written = _skills_guard(skilllib.install, name, directory=dir, force=force)
+    data = {"name": name, "path": str(dest), "written": written, "dry_run": False}
+    _emit_result("skills", data, ok=True, exit_code=ExitCode.OK)
+    if state.output == "rich":
+        verb = "Installed" if written else "Already up to date"
+        console.print(f"[green]{verb}[/] {name} → {dest}")
+
+
+@skills_app.command("uninstall")
+def skills_uninstall(
+    name: Annotated[str, typer.Argument(help="Skill name")] = skilllib.SKILL_NAME,
+    dir: _SKILL_DIR = None,
+    force: _SKILL_FORCE = False,
+) -> None:
+    """Remove an installed skill (refuses if the file appears locally edited)."""
+    dest, removed = _skills_guard(skilllib.uninstall, name, directory=dir, force=force)
+    data = {"name": name, "path": str(dest), "removed": removed}
+    _emit_result("skills", data, ok=True, exit_code=ExitCode.OK)
+    if state.output == "rich":
+        verb = "Removed" if removed else "Not installed"
+        console.print(f"[green]{verb}[/] {name} ({dest})")
 
 
 # ---------------------------------------------------------------------------

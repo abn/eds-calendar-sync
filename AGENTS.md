@@ -355,6 +355,23 @@ changes. This is skipped automatically when:
 - The interactive sync wizard was used (wizard selections serve as confirmation)
 
 
+### 6.10 Skills (`skills` subcommand)
+
+Installs a bundled agent skill (`SKILL.md`) that documents the automation contract —
+non-interactive flags, the JSON envelope, and exit codes — so an agent can drive the
+tool without being handed this file.
+
+| Subcommand | Behaviour |
+|-----------|-----------|
+| `skills list` | List bundled skills (JSON-friendly) |
+| `skills print [NAME]` | Write the `SKILL.md` to stdout — no filesystem writes |
+| `skills install [NAME]` | Write `SKILL.md` under `<root>/<NAME>/`; idempotent; `--force` overwrites a differing file; `--dry-run` |
+| `skills uninstall [NAME]` | Remove it; refuses if the file differs from the bundled copy unless `--force` |
+
+Root resolution: `--dir` > `EDS_CALENDAR_SYNC_SKILLS_DIR` > `~/.agents/skills` (default). The
+skill ships as package data (`skill_data/`) and is copied verbatim; no code is executed.
+
+
 ## 7. CLI Reference
 
 ```
@@ -397,6 +414,7 @@ config `state_db_path` > XDG/legacy default.
 | `migrate [OLD [NEW]]` | Update calendar IDs in state DB (audit/interactive/direct modes) |
 | `doctor` | Read-only environment/config preflight checks (exit `3` on failure) |
 | `config` | Show the effective configuration (paths + per-pair options) |
+| `skills [list\|print\|install\|uninstall]` | Install the bundled agent skill |
 | `status` | Show config, resolved calendar names, and per-pair DB summary |
 | `calendars` | List all configured EDS calendars |
 | `inspect UID` | Inspect / debug events in a calendar |

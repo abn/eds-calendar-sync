@@ -309,6 +309,7 @@ Commands:
   migrate     Update calendar IDs in state DB after GOA reconnection
   doctor      Read-only environment/config preflight checks
   config      Show the effective configuration (paths and per-pair options)
+  skills      Install the bundled agent skill (list/print/install/uninstall)
   status      Show sync configuration and state database summary
   calendars   List all configured EDS calendars
   inspect     Inspect / debug events in a calendar
@@ -371,6 +372,21 @@ eds-calendar-sync --output json --non-interactive --yes sync
 envelope), `--log-file PATH` also appends diagnostics to a file, `--progress` emits a liveness
 heartbeat during long runs, `--max-changes N` refuses the write that would exceed N mutations, and
 `--timeout SECONDS` bounds the run best-effort.
+
+### Agent skill
+
+The CLI can install a bundled skill that teaches an agent how to drive it (the non-interactive
+flags, JSON envelope, and exit codes):
+
+```bash
+eds-calendar-sync skills print                 # SKILL.md to stdout, no writes
+eds-calendar-sync skills install               # -> ~/.agents/skills/eds-calendar-sync/SKILL.md
+eds-calendar-sync skills install --dir PATH    # or a directory of your choice
+eds-calendar-sync skills uninstall             # remove (refuses if you edited it)
+```
+
+Default root is `~/.agents/skills`; override with `--dir` or `EDS_CALENDAR_SYNC_SKILLS_DIR`.
+Install is idempotent and never overwrites a differing file without `--force`.
 
 ## Systemd Timer Setup
 
