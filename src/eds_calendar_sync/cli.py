@@ -3,9 +3,9 @@ Command-line interface for EDS Calendar Sync.
 """
 
 import logging
+import os
 from configparser import ConfigParser
 from dataclasses import dataclass
-from dataclasses import field
 from datetime import date
 from pathlib import Path
 from typing import Annotated
@@ -21,11 +21,11 @@ from eds_calendar_sync.db import get_all_calendar_ids
 from eds_calendar_sync.db import migrate_calendar_id
 from eds_calendar_sync.db import query_status_all_pairs
 from eds_calendar_sync.eds_client import get_calendar_display_info
-from eds_calendar_sync.models import DEFAULT_CONFIG
-from eds_calendar_sync.models import DEFAULT_STATE_DB
 from eds_calendar_sync.models import CalendarPairConfig
 from eds_calendar_sync.models import CalendarSyncError
 from eds_calendar_sync.models import SyncConfig
+from eds_calendar_sync.models import default_config_path
+from eds_calendar_sync.models import default_state_db_path
 from eds_calendar_sync.sync import CalendarSynchronizer
 
 # ---------------------------------------------------------------------------
@@ -48,24 +48,45 @@ console = Console()
 
 @dataclass
 class _State:
-    config_path: Path = field(default_factory=lambda: DEFAULT_CONFIG)
-    state_db: Path = field(default_factory=lambda: DEFAULT_STATE_DB)
+    # None means "not set on the CLI" — resolved via env/XDG by the accessors
+    # below, so an explicit --config/--state-db still wins over env and config.
+    config_path: Path | None = None
+    state_db: Path | None = None
     verbose: bool = False
 
 
 state = _State()
 
 
+def _config_path() -> Path:
+    """Effective config path: --config, else EDS_CALENDAR_SYNC_CONFIG, else XDG."""
+    return state.config_path or default_config_path()
+
+
+def _state_db_path(global_defaults: dict[str, str] | None = None) -> Path:
+    """Effective state DB path: --state-db > env > config > XDG/legacy default."""
+    if state.state_db is not None:
+        return state.state_db
+    env = os.environ.get("EDS_CALENDAR_SYNC_STATE_DB")
+    if env:
+        return Path(env).expanduser()
+    if global_defaults:
+        raw = global_defaults.get("state_db_path")
+        if raw:
+            return Path(raw).expanduser()
+    return default_state_db_path()
+
+
 @app.callback()
 def _global(
     config: Annotated[
-        Path,
-        typer.Option("--config", "-c", help=f"Config file path (default: {DEFAULT_CONFIG})"),
-    ] = DEFAULT_CONFIG,
+        Path | None,
+        typer.Option("--config", "-c", help="Config file path (default: $XDG_CONFIG_HOME/... )"),
+    ] = None,
     state_db: Annotated[
-        Path,
-        typer.Option("--state-db", help=f"State DB path (default: {DEFAULT_STATE_DB})"),
-    ] = DEFAULT_STATE_DB,
+        Path | None,
+        typer.Option("--state-db", help="State DB path (default: $XDG_DATA_HOME/... )"),
+    ] = None,
     verbose: Annotated[
         bool,
         typer.Option("--verbose", "-v", help="Enable verbose debug output"),
@@ -273,9 +294,8 @@ def _build_config_for_pair(
     # start_date: CLI --from-date → pair → global → None
     start_date = _resolve_start_date(from_date, pair.start_date, global_defaults.get("start_date"))
 
-    # state_db_path: global config → CLI --state-db → built-in default
-    raw_db = global_defaults.get("state_db_path")
-    db_path = Path(raw_db).expanduser() if raw_db else state.state_db
+    # state_db_path: CLI --state-db > env > config > XDG/legacy default
+    db_path = _state_db_path(global_defaults)
 
     return SyncConfig(
         work_calendar_id=pair.work_calendar_id,
@@ -310,7 +330,7 @@ def _build_config(
     if to_personal and to_work:
         raise typer.BadParameter("--to-personal and --to-work are mutually exclusive")
 
-    global_defaults, pairs = _load_app_config(state.config_path)
+    global_defaults, pairs = _load_app_config(_config_path())
     work_id = work_calendar or global_defaults.get("work_calendar_id")
     personal_id = personal_calendar or global_defaults.get("personal_calendar_id")
 
@@ -636,7 +656,7 @@ def sync(
         )
         return
 
-    global_defaults, pairs = _load_app_config(state.config_path)
+    global_defaults, pairs = _load_app_config(_config_path())
 
     if pairs:
         _run_multi_pair(
@@ -707,7 +727,7 @@ def refresh(
         )
         return
 
-    global_defaults, pairs = _load_app_config(state.config_path)
+    global_defaults, pairs = _load_app_config(_config_path())
     if pairs:
         _run_multi_pair(
             pairs,
@@ -770,7 +790,7 @@ def clear(
         )
         return
 
-    global_defaults, pairs = _load_app_config(state.config_path)
+    global_defaults, pairs = _load_app_config(_config_path())
     if pairs:
         _run_multi_pair(
             pairs,
@@ -880,7 +900,7 @@ def _interactive_sync_setup() -> tuple[str, str, str]:
     Returns (work_id, personal_id, direction) where direction is one of
     'both', 'to-personal', 'to-work'.
     """
-    global_defaults, pairs = _load_app_config(state.config_path)
+    global_defaults, pairs = _load_app_config(_config_path())
     first_pair = pairs[0] if pairs else None
     config_work = (first_pair.work_calendar_id if first_pair else None) or global_defaults.get(
         "work_calendar_id"
@@ -974,7 +994,7 @@ def migrate(
 
     Useful after a GOA reconnection assigns a new EDS UID to a calendar.
     """
-    state_db_path = state.state_db
+    state_db_path = _state_db_path()
     if not state_db_path.exists():
         console.print(f"[bold red]Error:[/] State database not found: {state_db_path}")
         raise typer.Exit(1)
@@ -1094,21 +1114,23 @@ def status() -> None:
     from datetime import datetime
 
     # -- Configuration section -----------------------------------------------
-    config_exists = state.config_path.exists()
-    db_exists = state.state_db.exists()
+    cfg_path = _config_path()
+    db_path = _state_db_path()
+    config_exists = cfg_path.exists()
+    db_exists = db_path.exists()
 
     cfg_info = Text()
     cfg_info.append("  Config:   ", style="bold")
-    cfg_info.append(str(state.config_path) + " ")
+    cfg_info.append(str(cfg_path) + " ")
     cfg_info.append(
         "✓" if config_exists else "(not found)", style="green" if config_exists else "red"
     )
     cfg_info.append("\n  State DB: ", style="bold")
-    cfg_info.append(str(state.state_db) + " ")
+    cfg_info.append(str(db_path) + " ")
     cfg_info.append("✓" if db_exists else "(not found)", style="green" if db_exists else "yellow")
 
     # Try to resolve the configured calendar pairs' display names via EDS.
-    _, config_pairs = _load_app_config(state.config_path)
+    _, config_pairs = _load_app_config(_config_path())
 
     if config_pairs:
         cfg_info.append("\n")
@@ -1141,7 +1163,7 @@ def status() -> None:
     configured_pairs = {(cp.work_calendar_id, cp.personal_calendar_id) for cp in config_pairs}
 
     # -- State DB section ----------------------------------------------------
-    rows = query_status_all_pairs(state.state_db)
+    rows = query_status_all_pairs(db_path)
 
     if not rows:
         if not db_exists:
@@ -1330,7 +1352,7 @@ def verify(
 
     from eds_calendar_sync.verify import run_verify
 
-    global_defaults, pairs = _load_app_config(state.config_path)
+    global_defaults, pairs = _load_app_config(_config_path())
     first_pair = pairs[0] if pairs else None
     work_id = (
         work_calendar
@@ -1359,7 +1381,7 @@ def verify(
     ok = run_verify(
         work_calendar_id=work_id,
         personal_calendar_id=personal_id,
-        state_db_path=state.state_db,
+        state_db_path=_state_db_path(global_defaults),
         console=console,
         window_start=window_start,
         window_end=window_end,
