@@ -294,6 +294,8 @@ Global options (before the subcommand):
   --no-color            Disable ANSI colour (also honours NO_COLOR)
   --non-interactive     Never prompt; fail instead (does not imply --yes)
   --result-file PATH    Atomically write the JSON envelope to this path
+  --max-changes N       Refuse the write that would exceed N mutations (per pair)
+  --timeout SECONDS     Best-effort wall-clock limit on the sync run
   --version             Print the version and exit
 
 Commands:
@@ -302,6 +304,8 @@ Commands:
   clear       Remove all synced events without re-syncing
   verify      Post-sync audit: check expected events appear in both calendars
   migrate     Update calendar IDs in state DB after GOA reconnection
+  doctor      Read-only environment/config preflight checks
+  config      Show the effective configuration (paths and per-pair options)
   status      Show sync configuration and state database summary
   calendars   List all configured EDS calendars
   inspect     Inspect / debug events in a calendar
@@ -331,6 +335,8 @@ Options for verify:
   --personal-calendar, -p UID Personal calendar EDS UID (overrides config)
   --weeks N                   Number of weeks to audit (default: 4)
   --from-date YYYY-MM-DD      Start of the audit window (default: today)
+  --pair NAME                 Verify only the named [pair:NAME] section
+  --all-pairs                 Verify every configured pair (default: first only)
 ```
 
 ### Automation and exit codes
@@ -345,6 +351,7 @@ envelope and logs go to stderr. Exit codes:
 | `2` | Usage/config error (or a prompt required under `--non-interactive`) |
 | `3` | Environment error (EDS unreachable, UID missing, DB not writable) |
 | `4` | Partial failure (at least one pair errored) |
+| `5` | Change budget exceeded (`--max-changes` refused a write) |
 | `75` | Lock held by another run (retry later) |
 | `130` | Interrupted |
 

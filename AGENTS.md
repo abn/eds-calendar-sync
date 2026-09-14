@@ -376,6 +376,8 @@ This matches the existing `--verbose` placement.
 | `--no-color` | flag | off | Disable ANSI colour (also honours `NO_COLOR`) |
 | `--non-interactive` | flag | off | Never prompt; fail with USAGE if a prompt would be needed. Does **not** imply `--yes` |
 | `--result-file PATH` | path | — | Atomically write the JSON envelope to this path |
+| `--max-changes N` | int | — | Refuse the write that would exceed N mutations (per pair); exit `5` |
+| `--timeout SECONDS` | float | — | Best-effort wall-clock limit on the engine run |
 | `--version` | flag | — | Print the version and exit |
 
 Paths resolve as CLI > env (`EDS_CALENDAR_SYNC_CONFIG` / `EDS_CALENDAR_SYNC_STATE_DB`) >
@@ -390,6 +392,8 @@ config `state_db_path` > XDG/legacy default.
 | `clear` | Remove managed events without re-syncing |
 | `verify` | Post-sync audit: check expected events appear in both calendars |
 | `migrate [OLD [NEW]]` | Update calendar IDs in state DB (audit/interactive/direct modes) |
+| `doctor` | Read-only environment/config preflight checks (exit `3` on failure) |
+| `config` | Show the effective configuration (paths + per-pair options) |
 | `status` | Show config, resolved calendar names, and per-pair DB summary |
 | `calendars` | List all configured EDS calendars |
 | `inspect UID` | Inspect / debug events in a calendar |
@@ -443,6 +447,8 @@ no `--pair` is given, every pair is run in sequence after a single confirmation.
 | `--personal-calendar UID` | `-p` | str | — | EDS source UID for personal calendar |
 | `--weeks N` | | int | 4 | Number of weeks in the audit window |
 | `--from-date YYYY-MM-DD` | | str | today | Start of the audit window |
+| `--pair NAME` | | str | — | Verify only the named `[pair:NAME]` section |
+| `--all-pairs` | | flag | off | Verify every configured pair (default: first only) |
 
 ### Options for `inspect`
 
@@ -522,7 +528,7 @@ The sync result panel:
 | `2` | Usage/config error (bad flags, invalid config, a prompt required under `--non-interactive`) |
 | `3` | Environment error (EDS unreachable, calendar UID not found, state DB not writable) |
 | `4` | Partial failure (at least one pair errored) |
-| `5` | Change budget exceeded (reserved for `--max-changes`) |
+| `5` | Change budget exceeded (`--max-changes` refused a write) |
 | `75` | Pair lock held by another run (retryable; `EX_TEMPFAIL`) |
 | `130` | Interrupted (Ctrl-C) |
 
