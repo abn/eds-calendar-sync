@@ -23,7 +23,21 @@ _EXDATE_DATE_RE = re.compile(r"^EXDATE[^:\n]*:(\d{8})", re.MULTILINE)
 # content of already-synced events (e.g. new fields included/excluded,
 # new property normalisations).  Stored alongside each sync record so that
 # a version bump forces a one-time re-sync of all existing events.
-SANITIZER_VERSION = 2
+SANITIZER_VERSION = 4
+
+# Google Calendar's own machine-readable conference section, delimited by a
+# "-::~:~::...::~:~::-" marker pair and ending in "Please do not edit this
+# section."  It contains nothing but Meet plumbing, so it is dropped whole.
+_GMEET_BLOCK_RE = re.compile(r"-::~[~:]*::-.*?-::~[~:]*::-", re.DOTALL)
+
+# A Google Meet join URL and the matching dial-in helper URL.  Both embed the
+# meeting code, which is what Google matches on.
+_GMEET_URL_RE = re.compile(r"https?://meet\.google\.com/[a-z]{3}-[a-z]{4}-[a-z]{3}\S*")
+_GMEET_TEL_RE = re.compile(r"https?://tel\.meet/\S*")
+
+# Substituted for a Meet URL that appears outside Google's own block (e.g. one
+# added by a scheduling tool), so the surrounding sentence still reads sensibly.
+_GMEET_OMITTED = "(Google Meet link omitted — join from the work calendar)"
 
 
 class EventSanitizer:
@@ -49,6 +63,56 @@ class EventSanitizer:
         while prop:
             component.remove_property(prop)
             prop = component.get_first_property(prop_kind)
+
+    @classmethod
+    def _strip_google_meet_references(cls, event: ICalGLib.Component):
+        """Remove Google Meet join links from DESCRIPTION and LOCATION in-place.
+
+        Google Calendar refuses to let a second event use a Meet code that
+        belongs to another event.  When it finds one it applies meeting-code-reuse
+        protection: it mints a replacement code, rewrites DESCRIPTION with its own
+        join block and *clears LOCATION*.  The mirror then advertises a join link
+        that leads nowhere near the real meeting, and its location is gone.
+
+        Declaring the source conference in X-GOOGLE-CONFERENCE does not help —
+        verified against Google, which rotated the code anyway.  The code itself
+        is what it matches on, wherever it appears, so the only way to keep the
+        rest of the event intact is to carry no Meet code at all.
+
+        Everything else in DESCRIPTION/LOCATION is preserved verbatim; join the
+        meeting from the work calendar, which still holds the real link.
+        """
+
+        def _clean(text: str) -> str:
+            text = _GMEET_BLOCK_RE.sub("", text)
+            text = _GMEET_URL_RE.sub(_GMEET_OMITTED, text)
+            text = _GMEET_TEL_RE.sub(_GMEET_OMITTED, text)
+            # Tidy up the whitespace the removals leave behind.
+            text = re.sub(r"[ \t]+\n", "\n", text)
+            text = re.sub(r"\n{3,}", "\n\n", text)
+            return text.strip()
+
+        desc_prop = event.get_first_property(ICalGLib.PropertyKind.DESCRIPTION_PROPERTY)
+        if desc_prop:
+            original = desc_prop.get_description() or ""
+            cleaned = _clean(original)
+            if cleaned != original:
+                cls._remove_all_properties(event, ICalGLib.PropertyKind.DESCRIPTION_PROPERTY)
+                if cleaned:
+                    event.add_property(ICalGLib.Property.new_description(cleaned))
+
+        loc_prop = event.get_first_property(ICalGLib.PropertyKind.LOCATION_PROPERTY)
+        if loc_prop:
+            original = loc_prop.get_location() or ""
+            cleaned = _clean(original)
+            if cleaned != original:
+                # A location that was nothing but Meet URLs leaves only
+                # separators behind — drop the property rather than keep noise.
+                if not re.search(r"\w", cleaned.replace(_GMEET_OMITTED, "")):
+                    cleaned = ""
+                cls._remove_all_properties(event, ICalGLib.PropertyKind.LOCATION_PROPERTY)
+                if cleaned:
+                    event.add_property(ICalGLib.Property.new_location(cleaned))
 
     @staticmethod
     def _remove_all_components(component: ICalGLib.Component, comp_kind: ICalGLib.ComponentKind):
@@ -130,6 +194,11 @@ class EventSanitizer:
             # internal Exchange objects in the source tenant.  Keeping them
             # causes ErrorItemNotFound when the target Exchange server tries
             # to resolve those references.
+            #
+            # X-GOOGLE-CONFERENCE goes too.  Preserving it to declare the
+            # source Meet room was tried and verified not to work: Google
+            # rotates a reused meeting code regardless of how it is declared
+            # (see _strip_google_meet_references).
             ICalGLib.PropertyKind.X_PROPERTY,
             # COMMENT is stripped by M365 anyway (see is_managed_event comment),
             # but stripping proactively prevents it being used as the body fallback
@@ -140,7 +209,8 @@ class EventSanitizer:
 
         # Strip DESCRIPTION and LOCATION only in busy mode (personal→work)
         # or when private_work_sync is enabled (work→personal).
-        if mode == "busy" or private_work_sync:
+        strip_details = mode == "busy" or private_work_sync
+        if strip_details:
             strip_props += [
                 ICalGLib.PropertyKind.DESCRIPTION_PROPERTY,
                 ICalGLib.PropertyKind.LOCATION_PROPERTY,
@@ -155,6 +225,12 @@ class EventSanitizer:
             # Strip security/protocol-sensitive properties
             for prop_kind in strip_props:
                 cls._remove_all_properties(event, prop_kind)
+
+            # When the details are retained, they must not carry a Google Meet
+            # code: a Google-backed target would claim the event and overwrite
+            # them.  When they are stripped, there is nothing to clean.
+            if not strip_details:
+                cls._strip_google_meet_references(event)
 
             # Remove alarms to prevent duplicate notifications.
             # Preserved only when the caller has explicitly opted in.

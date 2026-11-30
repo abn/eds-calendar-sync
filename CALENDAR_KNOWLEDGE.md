@@ -204,6 +204,62 @@ CalDAV services (including Google) reject creating events where the `ORGANIZER` 
 
 Google Calendar preserves `CATEGORIES` through CalDAV round-trips, making it a reliable metadata carrier alongside Exchange.
 
+### Meeting Code Reuse Protection (Google Meet)
+
+When Google Calendar receives an event whose body carries a `meet.google.com/<code>`
+URL belonging to a *different* event, it treats the event as a copy and applies
+meeting-code-reuse protection:
+
+1. mints a **new** Meet code and attaches it as `X-GOOGLE-CONFERENCE`,
+2. rewrites `DESCRIPTION`, prepending its own join block containing the new code
+   and the text *"The Google Meet link was automatically updated to keep the
+   meeting private and secure"* (support link `?p=meeting_code_reuse`),
+3. **clears `LOCATION`**.
+
+So mirroring a Meet-backed work event produces a personal copy that advertises a
+join link leading nowhere near the real meeting, and loses `LOCATION` entirely.
+The organiser's original event is unaffected — only the copy gets a new code.
+
+### What does not work: declaring the conference
+
+Preserving the source `X-GOOGLE-CONFERENCE` instead of stripping it — so the mirror
+declares which existing Meet room it belongs to rather than looking like an
+unattributed copy — **was tried and verified not to work.** Google rotated the code
+anyway, on two separate live syncs:
+
+| Mirror | before | after declaring the source conference |
+|---|---|---|
+| A | `aaa-bbbb-ccc` | `ddd-eeee-fff` (source was `ggg-hhhh-iii`) |
+| B | `jjj-kkkk-lll` | `mmm-nnnn-ooo` (source was `ppp-qqqq-rrr`) |
+
+The meeting *code* is what Google matches on, wherever it appears. There is no way
+to put another event's live Meet code on a Google-hosted event.
+
+### What works: carry no Meet code
+
+`_strip_google_meet_references()` in `sanitizer.py` removes Google's delimited
+conference block from `DESCRIPTION` and replaces any remaining `meet.google.com`
+or `tel.meet` URL with a short "omitted" marker, in `LOCATION` too. Everything
+else in both properties is preserved verbatim. Give Google no code to match and it
+leaves the event alone — so the mirror keeps its real title, time, location and
+description, and simply has no join link. Join from the work calendar.
+
+Only Google Meet is affected; Teams/Zoom links are left intact.
+
+**Contaminated mirrors must be recreated, not updated.** Once Google has attached a
+conference to an event, it re-mints the code on *every* subsequent write even when
+the incoming payload contains no Meet reference at all. An existing bad mirror has
+to be deleted and re-created for the fix to take effect.
+
+### Server rewrites and change detection
+
+Google's rewrite can land *after* the post-write re-fetch, so the next run sees the
+mirror as "personally edited" and re-pushes it. `compute_hash` therefore treats all
+`X-` properties as volatile: `X-EVOLUTION-CALDAV-ETAG` changes on every server write
+and `X-GOOGLE-CONFERENCE` is server-attached, so neither can represent a change we
+authored. Note that changing `compute_hash` invalidates every stored hash, forcing a
+one-time re-push of all tracked pairs; it converges after a run or two.
+
 ---
 
 ## 5. Evolution Data Server (EDS) Internals
@@ -472,6 +528,7 @@ If a work event has a reminder and you copy it to the personal calendar with `VA
 | `ATTENDEE` | May trigger invite | Strip |
 | `VALARM` | Yes | |
 | `X-*` properties | Mostly stripped | |
+| `X-GOOGLE-CONFERENCE` | Replaced | Google mints its own code whenever it finds a Meet code belonging to another event — declaring the source link does not prevent it |
 
 ---
 

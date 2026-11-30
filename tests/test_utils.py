@@ -486,6 +486,24 @@ class TestComputeHash:
         other = self._vevent_with("VPI1", ["DTSTAMP:20260224T120000Z", "SEQUENCE:3"])
         assert compute_hash(base) == compute_hash(other)
 
+    def test_server_x_properties_ignored(self):
+        """Server-owned X- properties must not register as a content change.
+
+        X-EVOLUTION-CALDAV-ETAG changes on every server-side write and
+        X-GOOGLE-CONFERENCE is attached by Google itself.  Counting either as a
+        change makes the mirror look manually edited and triggers a needless
+        re-push on the next run.
+        """
+        base = self._vevent_with("SXI1", ["X-EVOLUTION-CALDAV-ETAG:63926898817"])
+        other = self._vevent_with(
+            "SXI1",
+            [
+                "X-EVOLUTION-CALDAV-ETAG:63926999999",
+                "X-GOOGLE-CONFERENCE:https://meet.google.com/abc-defg-hij",
+            ],
+        )
+        assert compute_hash(base) == compute_hash(other)
+
     def test_summary_change_differs(self):
         """Changing SUMMARY produces a different hash."""
         v1 = (

@@ -99,6 +99,16 @@ def _has_property(comp: ICalGLib.Component, kind: ICalGLib.PropertyKind) -> bool
     return comp.get_first_property(kind) is not None
 
 
+def _x_property_names(comp: ICalGLib.Component) -> list[str]:
+    """Return the names of all X- properties on comp, in document order."""
+    names = []
+    prop = comp.get_first_property(ICalGLib.PropertyKind.X_PROPERTY)
+    while prop:
+        names.append(prop.get_x_name())
+        prop = comp.get_next_property(ICalGLib.PropertyKind.X_PROPERTY)
+    return names
+
+
 # ---------------------------------------------------------------------------
 # TestIsManagedEvent
 # ---------------------------------------------------------------------------
@@ -188,6 +198,18 @@ class TestSanitizePropertyStripping:
         )
         assert not _has_property(result, ICalGLib.PropertyKind.X_PROPERTY)
 
+    def test_strips_google_conference(self):
+        """X-GOOGLE-CONFERENCE goes with the other X- properties.
+
+        Preserving it to declare the source Meet room was tried against Google
+        and verified not to work — it rotates a reused meeting code however the
+        code is declared.
+        """
+        result = _sanitize(
+            _make_vevent("SX2", ["X-GOOGLE-CONFERENCE:https://meet.google.com/abc-defg-hij"])
+        )
+        assert _x_property_names(result) == []
+
     def test_strips_comment_in_normal_mode(self):
         """COMMENT is always stripped (M365 strips it anyway; prevents body-fallback rejection)."""
         result = _sanitize(_make_vevent("SC1", ["COMMENT:Teams boilerplate"]))
@@ -254,6 +276,97 @@ class TestSanitizePropertyStripping:
 # ---------------------------------------------------------------------------
 
 
+class TestSanitizeGoogleMeetReferences:
+    """A retained DESCRIPTION/LOCATION must carry no Google Meet code.
+
+    Google refuses to let a second event reuse another event's Meet code: it
+    mints a replacement, rewrites DESCRIPTION with its own join block and clears
+    LOCATION.  Carrying no code is the only way to keep the rest intact.
+    """
+
+    _CODE = "abc-defg-hij"
+    _URL = f"https://meet.google.com/{_CODE}"
+    _DELIM = "-::~:~::~:~:~:~:~:~:~:~:~:~::~:~::-"
+    # Google's own machine-readable conference section, as Exchange relays it.
+    _BLOCK = (
+        f"{_DELIM}\\n"
+        f"Join with Google Meet: {_URL}\\n"
+        "Or dial: (US) +1 413-752-0170 PIN: 930181934#\\n"
+        f"More phone numbers: https://tel.meet/{_CODE}?pin=8496390144210&hs=7\\n\\n"
+        "Learn more about Meet at: https://support.google.com/a/users/answer/9282720\\n\\n"
+        "Please do not edit this section.\\n"
+        f"{_DELIM}"
+    )
+
+    @staticmethod
+    def _description(comp: ICalGLib.Component) -> str | None:
+        prop = comp.get_first_property(ICalGLib.PropertyKind.DESCRIPTION_PROPERTY)
+        return prop.get_description() if prop else None
+
+    @staticmethod
+    def _location(comp: ICalGLib.Component) -> str | None:
+        prop = comp.get_first_property(ICalGLib.PropertyKind.LOCATION_PROPERTY)
+        return prop.get_location() if prop else None
+
+    def test_description_of_only_meet_boilerplate_is_dropped(self):
+        result = _sanitize(_make_vevent("GM1", [f"DESCRIPTION:{self._BLOCK}"]))
+        assert self._description(result) is None
+
+    def test_surrounding_description_content_is_preserved(self):
+        """Only the Meet plumbing goes; real content either side of it stays."""
+        result = _sanitize(
+            _make_vevent(
+                "GM2",
+                [f"DESCRIPTION:Agenda: roadmap review\\n\\n{self._BLOCK}\\n\\nDial-in optional"],
+            )
+        )
+        desc = self._description(result)
+        assert "Agenda: roadmap review" in desc
+        assert "Dial-in optional" in desc
+        assert self._CODE not in desc
+
+    def test_meet_url_outside_the_block_is_replaced_not_left(self):
+        """A scheduling tool's own join line must lose the URL but keep its text."""
+        result = _sanitize(
+            _make_vevent("GM3", [f"DESCRIPTION:Join link for Google Meet: {self._URL}"])
+        )
+        desc = self._description(result)
+        assert self._CODE not in desc
+        assert "Join link for Google Meet:" in desc
+        assert "omitted" in desc
+
+    def test_location_of_only_meet_urls_is_dropped(self):
+        result = _sanitize(_make_vevent("GM4", [f"LOCATION:{self._URL}\\; {self._URL}"]))
+        assert self._location(result) is None
+
+    def test_location_keeps_the_real_room(self):
+        result = _sanitize(_make_vevent("GM5", [f"LOCATION:Room 3\\; {self._URL}"]))
+        loc = self._location(result)
+        assert "Room 3" in loc
+        assert self._CODE not in loc
+
+    def test_non_meet_description_untouched(self):
+        """An event with no Meet reference must pass through byte-for-byte."""
+        original = "Agenda:\\n- item one\\n- item two"
+        result = _sanitize(_make_vevent("GM6", [f"DESCRIPTION:{original}"]))
+        assert self._description(result) == "Agenda:\n- item one\n- item two"
+
+    def test_teams_links_are_not_touched(self):
+        """Only Google Meet rotates codes; other providers' links are left alone."""
+        teams = "https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc/0"
+        result = _sanitize(_make_vevent("GM7", [f"DESCRIPTION:Join: {teams}"]))
+        assert teams in self._description(result)
+
+    def test_private_mode_needs_no_cleaning(self):
+        """private_work_sync drops DESCRIPTION/LOCATION wholesale, Meet code and all."""
+        result = _sanitize(
+            _make_vevent("GM8", [f"DESCRIPTION:{self._BLOCK}", f"LOCATION:{self._URL}"]),
+            private_work_sync=True,
+        )
+        assert self._description(result) is None
+        assert self._location(result) is None
+
+
 class TestSanitizeModes:
     def test_normal_mode_keeps_summary(self):
         """mode='normal' preserves the original SUMMARY."""
@@ -316,6 +429,22 @@ class TestSanitizePrivateWorkSync:
             mode="busy",
         )
         assert not _has_property(result, ICalGLib.PropertyKind.LOCATION_PROPERTY)
+
+    def test_private_strips_google_conference(self):
+        """The conference link is a meeting detail — hide it along with LOCATION."""
+        result = _sanitize(
+            _make_vevent("PWC1", ["X-GOOGLE-CONFERENCE:https://meet.google.com/abc-defg-hij"]),
+            private_work_sync=True,
+        )
+        assert _x_property_names(result) == []
+
+    def test_busy_strips_google_conference(self):
+        """personal→work copies are availability only — no conference link."""
+        result = _sanitize(
+            _make_vevent("BSC1", ["X-GOOGLE-CONFERENCE:https://meet.google.com/abc-defg-hij"]),
+            mode="busy",
+        )
+        assert _x_property_names(result) == []
 
 
 # ---------------------------------------------------------------------------

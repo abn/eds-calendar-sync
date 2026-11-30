@@ -118,6 +118,16 @@ def compute_hash(ical_string: str) -> str:
         ICalGLib.PropertyKind.LASTMODIFIED_PROPERTY,  # Last modification time
         ICalGLib.PropertyKind.CREATED_PROPERTY,  # Creation time
         ICalGLib.PropertyKind.SEQUENCE_PROPERTY,  # Sequence number for updates
+        # X- properties are owned by the server, not by us:
+        # X-EVOLUTION-CALDAV-ETAG changes on every server-side write and
+        # X-GOOGLE-CONFERENCE is attached by Google Calendar itself.  Counting
+        # either as a change makes a mirror look manually edited, which
+        # re-pushes it on the next run for no reason.
+        #
+        # This does not lose source-side detection: a conference link only ever
+        # changes together with the DESCRIPTION/LOCATION text that carries the
+        # same join URL, so a genuine change still registers.
+        ICalGLib.PropertyKind.X_PROPERTY,
     ]
 
     def normalize_vevent(event):

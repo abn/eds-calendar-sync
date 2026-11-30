@@ -492,8 +492,20 @@ Events synced from work to personal calendar:
 - **CATEGORIES**: Original categories (replaced with sync marker)
 - **RECURRENCE-ID**: Occurrence marker (makes exceptions standalone events)
 - **STATUS**: Meeting status (prevents Exchange treating events as responses)
-- **X-* properties**: All vendor extensions (e.g. `X-MS-OLK-*`, `X-MICROSOFT-CDO-*`) that reference source-tenant Exchange objects
+- **X-* properties**: All vendor extensions (e.g. `X-MS-OLK-*`, `X-MICROSOFT-CDO-*`, `X-GOOGLE-CONFERENCE`) that reference source-tenant Exchange objects or server-side conferences
+- **Google Meet links**: Removed from `DESCRIPTION` and `LOCATION` even when details are retained (see below); other providers' links (Teams, Zoom) are left intact
 - **METHOD** *(VCALENDAR level)*: Prevents Exchange treating the create as a meeting invite or cancellation
+
+> **Why Google Meet links are removed even in non-private mode.** Google Calendar
+> will not let a second event use a Meet code belonging to another event. When it
+> finds one it mints a *replacement* code, rewrites `DESCRIPTION` with its own join
+> block and **clears `LOCATION`** — so the mirror advertises a link that leads
+> nowhere near the real meeting and loses its location. Declaring the source link
+> in `X-GOOGLE-CONFERENCE` does not help; this was tested and Google rotated the
+> code anyway. Removing the Meet URL is what keeps the title, time, location and
+> the rest of the description intact. Join from the work calendar, which still has
+> the real link. See
+> [CALENDAR_KNOWLEDGE.md](CALENDAR_KNOWLEDGE.md#meeting-code-reuse-protection-google-meet).
 
 **Modified Properties:**
 - **UID**: Regenerated as UUIDv4 (bypasses Microsoft's UID rewriting)

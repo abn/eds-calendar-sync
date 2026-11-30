@@ -106,7 +106,8 @@ All events written by the tool are sanitized before being written to the destina
 | `ATTENDEE` | Prevents phantom email notifications to colleagues |
 | `RECURRENCE-ID` | Makes each exception VEVENT a standalone event (Exchange rejects otherwise) |
 | `STATUS` | Prevents Exchange treating the create as a meeting response |
-| `X-*` properties | Vendor extensions (`X-MS-OLK-*`, `X-MICROSOFT-CDO-*`, …) referencing source-tenant objects |
+| `X-*` properties | Vendor extensions (`X-MS-OLK-*`, `X-MICROSOFT-CDO-*`, `X-GOOGLE-CONFERENCE`, …) referencing source-tenant objects |
+| Google Meet links | Removed from a *retained* `DESCRIPTION`/`LOCATION` (Google's conference block dropped, stray `meet.google.com`/`tel.meet` URLs replaced by an "omitted" marker). Google otherwise rotates the reused code, rewrites `DESCRIPTION` and clears `LOCATION`. Teams/Zoom links are kept. See `_strip_google_meet_references()` |
 | `COMMENT` | M365 strips it anyway; leaving it lets Exchange use it as the body fallback (`ErrorInvalidRequest`) |
 | `VALARM` sub-components | Duplicate notifications — stripped unless `keep_reminders` is set |
 | `METHOD` (VCALENDAR level) | Prevents the create being treated as a meeting invite/cancel |
@@ -189,6 +190,9 @@ volatile server-added properties are removed to prevent false-positive change de
 - `LAST-MODIFIED`
 - `CREATED`
 - `SEQUENCE`
+- all `X-*` properties (server-owned: `X-EVOLUTION-CALDAV-ETAG` changes on every server write,
+  `X-GOOGLE-CONFERENCE` is attached by Google). Changing this list invalidates every stored hash
+  and forces a one-time re-push of all tracked pairs.
 
 Both the source and target hashes are stored independently. On update, the target event is fetched
 back from EDS after writing (to capture any server-added properties) and its hash is stored.
