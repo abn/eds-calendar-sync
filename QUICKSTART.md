@@ -15,13 +15,13 @@ Get up and running with EDS Calendar Sync in 5 minutes.
 
 ```bash
 sudo dnf install python3-gobject evolution-data-server
-pipx install --system-site-packages "git+https://github.com/abn/eds-calendar-sync.git"
+pipx install --backend pip --system-site-packages "git+https://github.com/abn/eds-calendar-sync.git"
 ```
 
 **Using uv tool:**
 
 ```bash
-sudo dnf install python3-devel gobject-introspection-devel glib2-devel evolution-data-server
+sudo dnf install gcc python3-devel gobject-introspection-devel glib2-devel cairo-devel evolution-data-server
 uv tool install "git+https://github.com/abn/eds-calendar-sync.git"
 ```
 

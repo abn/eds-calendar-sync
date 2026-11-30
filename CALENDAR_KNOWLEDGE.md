@@ -184,6 +184,22 @@ The retry path logs the sanitized iCal at WARNING level before stripping, making
 
 When a GNOME Online Accounts (GOA) connection for an Exchange/Google account is removed and re-added, EDS assigns **new calendar UIDs** to the sources. The state database contains the old UIDs which no longer resolve. The `migrate` subcommand handles this: it finds all UIDs in the DB that no longer exist in EDS and prompts for their replacements.
 
+`migrate` audit mode is interactive (numbered picker). When stdin is not a TTY (e.g. a `!` shell
+in an agent session) the prompt aborts; use the direct form `migrate OLD NEW` instead, preview it
+with `--dry-run`, and update `work_calendar_id` / `personal_calendar_id` in the config file too.
+Event UIDs inside the reconnected calendar survive: after a 2026-11 reconnection, all 314 tracked
+personal→work pairs matched after `migrate`, with no mass recreate.
+
+### "Object is out of sync (21)" on Modify After GOA Reconnection
+
+`e-client-error-quark: Cannot modify calendar object: Object is out of sync (21)` — seen on
+`modify_object_sync()` for 2 of ~314 managed work events right after a GOA reconnection + `migrate`
+(both past events, last modified two months earlier). It persisted after `ECal.Client.refresh_sync()`.
+Likely cause (unverified): the rebuilt EWS cache holds a stale ChangeKey for those items.
+Workaround that worked: `remove_object_sync(uid, None, ObjModType.ALL)` succeeds where modify
+fails; delete the work copy, delete its `sync_state` row (`source_uid = <work uid>` for
+`origin='target'`), and the next sync recreates it cleanly.
+
 ---
 
 ## 4. Google Calendar Behaviour
@@ -640,6 +656,8 @@ Commit the state DB after each successful create/modify/delete, not once at the 
 | `e-cal-client-error-quark` code 1 | EDS generic | Object not found (event was externally deleted). Handle silently. |
 | `unable to open database file` | SQLite via EDS systemd service | ReadWritePaths covers file but not parent dir. Fix: point ReadWritePaths at parent directory. |
 | `Read-only calendars can't be modified` | EDS | Calendar is read-only (e.g. Birthdays). Check writability before sync. |
+| `Cannot modify calendar object: Object is out of sync (21)` | EDS EWS backend | Stale cached item after GOA reconnection (likely ChangeKey). Refresh does not help; delete the work copy + its state row and resync. See §3. |
+| `status=203/EXEC … No such file or directory` (systemd) | systemd / pipx | Fedora upgrade removed the venv's Python (e.g. 3.14 → 3.15). Reinstall: `pipx install --backend pip --python /usr/bin/python3.X --system-site-packages <spec>` — uses distro `python3-gobject`, avoiding a PyGObject source build (no wheel for new Pythons; needs gcc). The uv backend ignores system site-packages during resolution and still tries to build. |
 
 ---
 

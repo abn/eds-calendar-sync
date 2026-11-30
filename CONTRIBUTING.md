@@ -9,8 +9,13 @@ Poetry 2.x is used for dependency management during development. The project ven
 configured with `system-site-packages = true` (see `poetry.toml`) so the system
 `python3-gobject` package is accessible without reinstalling it from PyPI.
 
+`poetry.lock` pins exact PyGObject/pycairo versions, and Poetry rebuilds them from
+source whenever Fedora ships different ones (PyPI has no Linux wheels). Install a
+compiler and headers so `poetry sync` can do that.
+
 ```bash
-sudo dnf install python3-gobject evolution-data-server
+sudo dnf install python3-gobject evolution-data-server \
+    gcc python3-devel gobject-introspection-devel cairo-devel
 pipx install poetry        # or: curl -sSL https://install.python-poetry.org | python3 -
 poetry install             # creates .venv with system-site-packages
 poetry shell               # activate the venv

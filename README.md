@@ -58,15 +58,27 @@ so both install methods below arrange access to it differently.
 # System libraries (provides the gi module and EDS typelibs)
 sudo dnf install python3-gobject evolution-data-server
 
-# Install — --system-site-packages gives the tool's venv access to the system gi
-pipx install --system-site-packages "git+https://github.com/abn/eds-calendar-sync.git"
+# Install — --system-site-packages gives the tool's venv access to the system gi.
+# --backend pip matters: pipx's uv backend ignores system site-packages when
+# resolving and tries to compile PyGObject from source instead.
+pipx install --backend pip --system-site-packages "git+https://github.com/abn/eds-calendar-sync.git"
+```
+
+**After a Fedora upgrade that changes the Python version** (e.g. 3.14 → 3.15), the
+pipx venv points at a removed interpreter and the systemd unit fails with
+`status=203/EXEC`. `pipx reinstall` tries the broken interpreter first, so remove
+the venv and install again:
+
+```bash
+rm -rf ~/.local/share/pipx/venvs/eds-calendar-sync
+pipx install --backend pip --python /usr/bin/python3 --system-site-packages "git+https://github.com/abn/eds-calendar-sync.git"
 ```
 
 **Using uv tool:**
 
 ```bash
-# Build-time headers so uv can compile PyGObject from source
-sudo dnf install python3-devel gobject-introspection-devel glib2-devel evolution-data-server
+# Compiler and headers so uv can build PyGObject and pycairo from source
+sudo dnf install gcc python3-devel gobject-introspection-devel glib2-devel cairo-devel evolution-data-server
 
 uv tool install "git+https://github.com/abn/eds-calendar-sync.git"
 ```
